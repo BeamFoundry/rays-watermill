@@ -141,6 +141,13 @@ var _ = Describe("GoChannel Driver", func() {
 		Expect(ackMsg.Context().Err()).To(Succeed())
 		ackMsg.Ack()
 		Eventually(ackMsg.Context().Done(), 2*time.Second).Should(BeClosed())
+
+		// Nack() also releases the per-delivery derived context even while the worker stays active
+		Expect(pub.Publish("t.wctx.ack", message.NewMessage("wc-nack", []byte("retry")))).To(Succeed())
+		nackMsg := <-ackCh
+		Expect(nackMsg.Context().Err()).To(Succeed())
+		nackMsg.Nack()
+		Eventually(nackMsg.Context().Done(), 2*time.Second).Should(BeClosed())
 		ackCancel()
 		Eventually(ackCh, 2*time.Second).Should(BeClosed())
 

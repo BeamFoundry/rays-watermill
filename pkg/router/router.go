@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,7 @@ type RouterSubscription struct {
 	onClose   func()
 	topic     string
 	callbacks sync.WaitGroup
+	stopOnce  sync.Once
 	mu        sync.Mutex
 	closed    bool
 }
@@ -39,28 +41,27 @@ func (s *RouterSubscription) setOnClose(fn func()) {
 }
 
 // Close stops this handler on the Watermill router and waits for in-flight callbacks
-// to finish (unless invoked from inside this subscription's own callback).
+// to finish (unless invoked from inside this subscription's own callback). Repeated
+// external calls all wait until in-flight callbacks have completed.
 func (s *RouterSubscription) Close() Error {
-	s.mu.Lock()
-	if s.closed {
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		onClose := s.onClose
+		s.onClose = nil
 		s.mu.Unlock()
-		return nil
-	}
-	s.closed = true
-	onClose := s.onClose
-	s.onClose = nil
-	s.mu.Unlock()
 
-	s.handler.Stop()
-	if s.cancel != nil {
-		s.cancel()
-	}
-	<-s.handler.Stopped()
+		s.handler.Stop()
+		if s.cancel != nil {
+			s.cancel()
+		}
+		<-s.handler.Stopped()
+		if onClose != nil {
+			onClose()
+		}
+	})
 	if activeSubLocal.Get() != s {
 		s.callbacks.Wait()
-	}
-	if onClose != nil {
-		onClose()
 	}
 	return nil
 }
@@ -133,7 +134,11 @@ type RouterManager struct {
 
 var (
 	createRouter      = message.NewRouter
-	createPoisonQueue = middleware.PoisonQueue
+	createPoisonQueue = func(pub message.Publisher, topic string) (message.HandlerMiddleware, error) {
+		return middleware.PoisonQueueWithFilter(pub, topic, func(err error) bool {
+			return !errors.Is(err, context.Canceled)
+		})
+	}
 )
 
 // NewRouterManager constructs a [RouterManager] configured with cfg, logger, optional

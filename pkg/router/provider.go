@@ -132,6 +132,36 @@ func (p *WatermillMessagingProvider) Access() WatermillAccess {
 	return &watermillAccessAdapter{provider: p}
 }
 
+type nonClosingPublisher struct {
+	next message.Publisher
+}
+
+func (p *nonClosingPublisher) Publish(topic string, messages ...*message.Message) error {
+	//nolint:wrapcheck // Transparently forwards underlying Watermill publisher error
+	return p.next.Publish(topic, messages...)
+}
+
+func (p *nonClosingPublisher) Close() error { return nil }
+
+type nonClosingSubscriber struct {
+	next message.Subscriber
+}
+
+func (s *nonClosingSubscriber) Subscribe(ctx context.Context, topic string) (<-chan *message.Message, error) {
+	//nolint:wrapcheck // Transparently forwards underlying Watermill subscriber error
+	return s.next.Subscribe(ctx, topic)
+}
+
+func (s *nonClosingSubscriber) SubscribeInitialize(topic string) error {
+	if init, ok := s.next.(message.SubscribeInitializer); ok {
+		//nolint:wrapcheck // Transparently forwards underlying Watermill SubscribeInitialize error
+		return init.SubscribeInitialize(topic)
+	}
+	return nil
+}
+
+func (s *nonClosingSubscriber) Close() error { return nil }
+
 type watermillAccessAdapter struct {
 	provider *WatermillMessagingProvider
 }
@@ -141,7 +171,11 @@ func (a *watermillAccessAdapter) Router() *message.Router {
 }
 
 func (a *watermillAccessAdapter) Publisher(name string) (message.Publisher, Error) {
-	return a.provider.rawPublisher(name)
+	pub, err := a.provider.rawPublisher(name)
+	if err != nil {
+		return nil, err
+	}
+	return &nonClosingPublisher{next: pub}, nil
 }
 
 func (a *watermillAccessAdapter) Subscriber(name string, opts ...messaging.SubscribeOption) (message.Subscriber, Error) {
@@ -149,7 +183,11 @@ func (a *watermillAccessAdapter) Subscriber(name string, opts ...messaging.Subsc
 	if err != nil {
 		return nil, err
 	}
-	return a.provider.rawSubscriber(name, resolved)
+	sub, err := a.provider.rawSubscriber(name, resolved)
+	if err != nil {
+		return nil, err
+	}
+	return &nonClosingSubscriber{next: sub}, nil
 }
 
 func (a *watermillAccessAdapter) Logger() watermill.LoggerAdapter {

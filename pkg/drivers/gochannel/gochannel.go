@@ -174,6 +174,14 @@ func (sc *sharedChannel) subscribeCompeting(ctx context.Context, topic, group st
 				//nolint:contextcheck // Propagates upstream message Ack/Nack cancellation into worker-derived context
 				stop := context.AfterFunc(origCtx, derivedCancel)
 				context.AfterFunc(derivedCtx, func() { stop() })
+				go func() {
+					select {
+					case <-msg.Acked():
+					case <-msg.Nacked():
+					case <-derivedCtx.Done():
+					}
+					derivedCancel()
+				}()
 				//nolint:contextcheck // workerMsgContext inherits derivedCtx cancellation, deadline, and values
 				msg.SetContext(&workerMsgContext{
 					Context:  derivedCtx,

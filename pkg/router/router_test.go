@@ -132,6 +132,16 @@ func (p *recordingPub) Publish(_ string, _ ...*message.Message) error {
 
 func (p *recordingPub) Close() error { return nil }
 
+type initStubPubSub struct {
+	stubPubSub
+	initTopic string
+}
+
+func (s *initStubPubSub) SubscribeInitialize(topic string) error {
+	s.initTopic = topic
+	return nil
+}
+
 type stubEngine struct {
 	pub    message.Publisher
 	sub    message.Subscriber
@@ -212,9 +222,19 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		rawPub, err := access.Publisher("default")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rawPub).NotTo(BeNil())
+		// Closing WatermillAccess publisher/subscriber views is a no-op and keeps provider handles live
+		Expect(rawPub.Publish("access.noop", message.NewMessage("ap1", nil))).To(Succeed())
+		Expect(rawPub.Close()).To(Succeed())
 		rawSub, err := access.Subscriber("gochannel:primary", messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rawSub).NotTo(BeNil())
+		rawCtx, rawCancel := context.WithCancel(context.Background())
+		rawCh, rawSubErr := rawSub.Subscribe(rawCtx, "access.noop")
+		Expect(rawSubErr).NotTo(HaveOccurred())
+		rawCancel()
+		Eventually(rawCh, 2*time.Second).Should(BeClosed())
+		Expect(rawSub.(message.SubscribeInitializer).SubscribeInitialize("access.noop")).To(Succeed())
+		Expect(rawSub.Close()).To(Succeed())
 		_, err = access.Subscriber("default", messaging.WithBroadcast(), messaging.WithConsumerGroup("bad"))
 		Expect(err).To(HaveOccurred())
 
@@ -370,7 +390,7 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Eventually(bRecv, 2*time.Second).Should(Receive(Equal("still-b")))
 		Expect(subB.Close()).To(Succeed())
 
-		// RouterSubscription.Close waits for in-flight callbacks to drain
+		// RouterSubscription.Close waits for in-flight callbacks to drain across repeated external callers
 		inCallback := make(chan struct{})
 		releaseCallback := make(chan struct{})
 		var callbackDone atomic.Bool
@@ -383,28 +403,51 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ps3.Publish(context.Background(), "drain.topic", messaging.NewMessage("d1", nil))).To(Succeed())
 		Eventually(inCallback, 2*time.Second).Should(BeClosed())
-		closeDone := make(chan struct{})
+		closeDone1 := make(chan struct{})
+		closeDone2 := make(chan struct{})
 		go func() {
 			defer GinkgoRecover()
 			Expect(sDrain.Close()).To(Succeed())
-			close(closeDone)
+			close(closeDone1)
 		}()
-		Consistently(closeDone, 30*time.Millisecond).ShouldNot(BeClosed())
+		go func() {
+			defer GinkgoRecover()
+			Expect(sDrain.Close()).To(Succeed())
+			close(closeDone2)
+		}()
+		Consistently(closeDone1, 30*time.Millisecond).ShouldNot(BeClosed())
+		Consistently(closeDone2, 30*time.Millisecond).ShouldNot(BeClosed())
 		close(releaseCallback)
-		Eventually(closeDone, 2*time.Second).Should(BeClosed())
+		Eventually(closeDone1, 2*time.Second).Should(BeClosed())
+		Eventually(closeDone2, 2*time.Second).Should(BeClosed())
 		Expect(callbackDone.Load()).To(BeTrue())
 
-		// Self-close from inside a subscription callback does not deadlock
+		// Self-close from inside a subscription callback does not deadlock,
+		// while a subsequent external Close still waits for the callback to finish.
 		var selfSub messaging.Subscription
 		selfClosed := make(chan struct{})
+		releaseSelf := make(chan struct{})
+		var selfDone atomic.Bool
 		selfSub, err = ps3.Subscribe(context.Background(), "self.close", func(context.Context, *messaging.Message) Error {
 			Expect(selfSub.Close()).To(Succeed())
 			close(selfClosed)
+			<-releaseSelf
+			selfDone.Store(true)
 			return nil
 		}, messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ps3.Publish(context.Background(), "self.close", messaging.NewMessage("sc1", nil))).To(Succeed())
 		Eventually(selfClosed, 2*time.Second).Should(BeClosed())
+		extCloseDone := make(chan struct{})
+		go func() {
+			defer GinkgoRecover()
+			Expect(selfSub.Close()).To(Succeed())
+			close(extCloseDone)
+		}()
+		Consistently(extCloseDone, 30*time.Millisecond).ShouldNot(BeClosed())
+		close(releaseSelf)
+		Eventually(extCloseDone, 2*time.Second).Should(BeClosed())
+		Expect(selfDone.Load()).To(BeTrue())
 
 		// Start when already started is a no-op
 		Expect(prov.RouterManager().Start(context.Background())).To(Succeed())
@@ -598,7 +641,8 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Expect(err).To(HaveOccurred())
 		Expect(pMidClose.Close()).To(Succeed())
 
-		// Guarded callback Nacks closed-handle deliveries without invoking user callback or diverting to PoisonQueue
+		// Guarded callback Nacks closed-handle deliveries without invoking user callback or diverting to PoisonQueue,
+		// even when BOTH Retry and PoisonQueue are enabled and the message context is canceled.
 		var bGuard messaging.PubSub
 		var guardCalls atomic.Int32
 		var poisonPubCalls atomic.Int32
@@ -617,6 +661,12 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 					CloseTimeout: 2 * time.Second,
 					Middlewares: MiddlewareConfig{
 						PoisonQueueTopic: "dlq.guard",
+						Retry: RetryMiddlewareConfig{
+							MaxRetries:      2,
+							InitialInterval: 5 * time.Millisecond,
+							MaxInterval:     10 * time.Millisecond,
+							Multiplier:      1.0,
+						},
 					},
 				},
 			},
@@ -634,7 +684,59 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Eventually(emitMsg.Nacked(), 2*time.Second).Should(BeClosed())
 		Expect(guardCalls.Load()).To(Equal(int32(0)))
 		Expect(poisonPubCalls.Load()).To(Equal(int32(0)))
+
+		// Also verify context.Canceled returned directly by Retry skips PoisonQueue and Nacks
+		canceledMsg := message.NewMessage("canceled-1", []byte("y"))
+		canceledCtx, cancelFn := context.WithCancel(context.Background())
+		cancelFn()
+		canceledMsg.SetContext(canceledCtx)
+		canceledEmit := &emittingSub{msg: canceledMsg}
+		pCanceled, err := router.NewWatermillMessagingProvider(
+			&router.ProviderConfig{
+				Primary: "stub",
+				Router: RouterConfig{
+					CloseTimeout: 2 * time.Second,
+					Middlewares: MiddlewareConfig{
+						PoisonQueueTopic: "dlq.guard",
+						Retry: RetryMiddlewareConfig{
+							MaxRetries:      1,
+							InitialInterval: 5 * time.Millisecond,
+							MaxInterval:     10 * time.Millisecond,
+							Multiplier:      1.0,
+						},
+					},
+				},
+			},
+			map[string]WatermillDriverEngine{"stub": &stubEngine{pub: poisonRecPub, sub: canceledEmit}},
+			nil, nil, nil, nil, nil,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		bCanceled, err := pCanceled.Provide("stub")
+		Expect(err).NotTo(HaveOccurred())
+		sCanceled, err := bCanceled.Subscribe(context.Background(), "t.canceled", func(context.Context, *messaging.Message) Error {
+			return nil
+		})
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(canceledMsg.Nacked(), 2*time.Second).Should(BeClosed())
+		Expect(poisonPubCalls.Load()).To(Equal(int32(0)))
+		Expect(sCanceled.Close()).To(Succeed())
+		Expect(pCanceled.Close()).To(Succeed())
 		Expect(pGuard.Close()).To(Succeed())
+
+		// WatermillAccess Subscriber forwards SubscribeInitialize when underlying subscriber supports it
+		initSub := &initStubPubSub{}
+		pInit, err := router.NewWatermillMessagingProvider(
+			&router.ProviderConfig{Primary: "stub", Router: DefaultRouterConfig()},
+			map[string]WatermillDriverEngine{"stub": &stubEngine{pub: initSub, sub: initSub}},
+			nil, nil, nil, nil, nil,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		accSub, err := pInit.Access().Subscriber("stub")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(accSub.(message.SubscribeInitializer).SubscribeInitialize("init.topic")).To(Succeed())
+		Expect(initSub.initTopic).To(Equal("init.topic"))
+		Expect(accSub.Close()).To(Succeed())
+		Expect(pInit.Close()).To(Succeed())
 
 		// Nil ProviderConfig defaults cleanly
 		pNilCfg, err := router.NewWatermillMessagingProvider(nil, nil, nil, nil, nil, nil, nil)

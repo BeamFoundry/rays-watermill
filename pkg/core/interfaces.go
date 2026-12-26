@@ -42,6 +42,9 @@ type WatermillSubscriberDecorator interface {
 // [message.Publisher], [message.Subscriber], and [watermill.LoggerAdapter] for callers
 // that require native Watermill APIs (e.g., CQRS, forwarder, or custom router handlers).
 //
+// Publishers and subscribers returned by [WatermillAccess] are non-closing views over
+// provider-owned resources; lifecycle closure is managed centrally by the provider.
+//
 // Note: for managed subscriptions opened through [messaging.PubSub] / [messaging.Subscriber]
 // or declarative MessageListeners, register a [WatermillSubscriberDecorator] Beam rather than
 // calling Router().AddSubscriberDecorators so decoration wraps the driver before backend
