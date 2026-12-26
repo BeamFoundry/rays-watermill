@@ -87,7 +87,7 @@ rays:
 
 ## Common Overrides in `application.yaml`
 
-You only need to declare the keys you want to change — everything else falls back to the embedded defaults:
+For router settings and the built-in `"primary"` driver instances, you only need to declare the keys you want to change — omitted keys retain their embedded defaults. When defining a **new named driver instance** directly in YAML (such as `drivers.kafka.orders` below), declare every field that instance needs (or call `ctx.CopyDefaultConfig` first, see [Multiple Broker Instances](#multiple-broker-instances)), because explicitly configured named instances do **not** inherit omitted fields from `primary`:
 
 ```yaml
 rays:
@@ -161,7 +161,9 @@ ctx.CopyDefaultConfig(
 )
 ```
 
-> **💡 Fallback Behavior:** If you reference an instance name that is not explicitly configured under `rays.watermill.drivers.<driver>` (for example `redisstream:extra`), the driver falls back to its `"primary"` instance configuration (or driver defaults if `"primary"` is absent).
+> **💡 Fallback vs Explicit Named Instances:**
+> - If you reference an instance name that is **absent** from `rays.watermill.drivers.<driver>` (for example `redisstream:extra`), the driver falls back to its `"primary"` instance configuration (or driver defaults if `"primary"` is absent).
+> - If you **explicitly declare** a named instance map under `rays.watermill.drivers.<driver>.<instance>` in YAML, that map is bound as a whole and does **not** inherit omitted keys from `"primary"` (for example, declaring a named `sql` instance with only `dsn` leaves `driver: ""` and `autoInitializeSchema: false`). Either declare all required fields on the named instance or call `ctx.CopyDefaultConfig(...)` before `ctx.Initialize()`.
 
 ### Targeting Named Instances in Code
 

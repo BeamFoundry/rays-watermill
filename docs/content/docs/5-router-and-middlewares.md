@@ -65,7 +65,7 @@ Your Handler
 > **💡 Why This Order Matters:**
 > - **`Recoverer` is inside `Retry` and `PoisonQueue`:** If your handler panics, `Recoverer` converts the panic into a standard error *before* `Retry` and `PoisonQueue` see it — so panics can be retried and dead-lettered cleanly instead of crashing the worker goroutine.
 > - **`PoisonQueue` wraps `Retry`:** A transient failure that succeeds on retry #2 is **never** sent to the poison queue. Only after `Retry` exhausts all attempts does `PoisonQueue` publish the message to the dead-letter topic and acknowledge the original delivery.
-> - **Shutdown cancellation is NOT dead-lettered:** `PoisonQueue` uses `middleware.PoisonQueueWithFilter` to exclude `context.Canceled`, ensuring messages interrupted by a clean application shutdown are Nacked and redelivered rather than sent to the poison queue.
+> - **Canceled errors are NOT dead-lettered:** `PoisonQueue` uses `middleware.PoisonQueueWithFilter` to exclude errors matching `context.Canceled` (`errors.Is(err, context.Canceled)`), so handlers that propagate context cancellation during shutdown are Nacked rather than sent to the poison queue. Any other returned error that does not wrap `context.Canceled` remains eligible for dead-lettering.
 > - **Single-broker scope for `poisonQueue.topic`:** The built-in `poisonQueue.topic` publishes dead-lettered messages to the `"default"` (`rays.watermill.primary`) broker. In multi-broker deployments that need per-broker dead-letter isolation, leave `poisonQueue.topic: ""` and register a custom `WatermillMiddleware` Beam.
 
 ---
@@ -114,6 +114,16 @@ var (
 Wraps every driver `message.Publisher` when it is created (for example, to stamp service-wide metadata headers or collect metrics — this is how `pkg/contrib/otel` instruments publishers):
 
 ```go
+package messaging
+
+import (
+    "github.com/ThreeDotsLabs/watermill/message"
+
+    . "github.com/BeamFoundry/rays/pkg/core"
+    . "github.com/BeamFoundry/rays/pkg/lang"
+    . "github.com/BeamFoundry/rays-watermill/pkg/core"
+)
+
 type ServiceHeaderDecorator struct {
     Component
 }
@@ -137,6 +147,16 @@ var (
 Wraps every driver `message.Subscriber` **before** subscriptions are opened:
 
 ```go
+package messaging
+
+import (
+    "github.com/ThreeDotsLabs/watermill/message"
+
+    . "github.com/BeamFoundry/rays/pkg/core"
+    . "github.com/BeamFoundry/rays/pkg/lang"
+    . "github.com/BeamFoundry/rays-watermill/pkg/core"
+)
+
 type TenantSubscriberDecorator struct {
     Component
 }
@@ -214,8 +234,8 @@ var _, _ = any(&NativeWatermillSetup{}).(Stereotype)
 | `Subscriber(name string, opts ...messaging.SubscribeOption) (message.Subscriber, Error)` | Returns a scoped view over the cached, decorated driver subscriber. Calling `Close()` cancels only subscriptions opened through that view without closing the underlying shared driver. Forwards `SubscribeInitialize(topic)` when supported by the driver (such as SQL). |
 | `Logger() watermill.LoggerAdapter` | Returns the `RaysLoggerAdapter` bridged to Rays `Logging`. |
 
-> **💧 Watermill Developer Note — Message Conversion & Logging Helpers:**
-> - `core.ToWatermillMessage(msg *messaging.Message) *message.Message`
-> - `core.FromWatermillMessage(msg *message.Message) *messaging.Message`
-> - `core.NewRaysLoggerAdapter(logger core.Logging) *core.RaysLoggerAdapter`
-> - Structured errors use `core.NewWatermillError` / `core.NewWatermillWrappedError` with canonical error names: `WatermillError`, `WatermillConfigError`, `WatermillDriverError`, and `WatermillRouterError`.
+> **💧 Watermill Developer Note — Message Conversion & Logging Helpers** (`wmcore` = `github.com/BeamFoundry/rays-watermill/pkg/core`, `rayscore` = `github.com/BeamFoundry/rays/pkg/core`):
+> - `wmcore.ToWatermillMessage(msg *messaging.Message) *message.Message`
+> - `wmcore.FromWatermillMessage(msg *message.Message) *messaging.Message`
+> - `wmcore.NewRaysLoggerAdapter(logger rayscore.Logging) *wmcore.RaysLoggerAdapter`
+> - Structured errors use `wmcore.NewWatermillError` / `wmcore.NewWatermillWrappedError` with canonical error names: `WatermillError`, `WatermillConfigError`, `WatermillDriverError`, and `WatermillRouterError`.

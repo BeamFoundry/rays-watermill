@@ -13,10 +13,12 @@ The **`sql`** driver stores and polls messages directly inside PostgreSQL or MyS
 go get github.com/BeamFoundry/rays-watermill/pkg/drivers/sql
 ```
 
-Underscore-import it in `main.go` (along with your preferred `database/sql` driver such as `pgx` or `go-sql-driver/mysql` if opening connections via `dsn`):
+Underscore-import it in `main.go` (along with your preferred `database/sql` driver such as `github.com/jackc/pgx/v5/stdlib` or `github.com/go-sql-driver/mysql` if opening connections via `dsn`):
 
 ```go
 import (
+    _ "github.com/jackc/pgx/v5/stdlib" // registers database/sql driver named "pgx"
+
     _ "github.com/BeamFoundry/rays-watermill"
     _ "github.com/BeamFoundry/rays-watermill/pkg/drivers/sql"
 )
@@ -76,6 +78,8 @@ var (
 package config
 
 import (
+    "time"
+
     wmsql "github.com/ThreeDotsLabs/watermill-sql/v4/pkg/sql"
 
     . "github.com/BeamFoundry/rays/pkg/core"
@@ -109,10 +113,10 @@ rays:
     drivers:
       sql:
         primary:
-          driver: "postgres"          # database/sql driver name (required unless SQLDBProvider is used)
+          driver: "pgx"               # Must match your imported database/sql driver ("pgx" for pgx/v5/stdlib, "postgres" for lib/pq, "mysql" for go-sql-driver/mysql; embedded primary default is "postgres")
           dsn: ""                     # Connection string (required unless SQLDBProvider is used)
           schemaAdapter: "postgres"   # "postgres" | "postgresql" | "postgres-queue" | "mysql" | "mysql-queue"
-          autoInitializeSchema: true  # Automatically create Watermill SQL tables
+          autoInitializeSchema: true  # Automatically create Watermill SQL tables (embedded primary default is true; set explicitly on named instances)
           pollInterval: 1s            # Polling interval (defaults to 1s if <= 0)
           consumerGroup: ""           # Default competing consumer group (must be empty for *-queue schemas)
 ```

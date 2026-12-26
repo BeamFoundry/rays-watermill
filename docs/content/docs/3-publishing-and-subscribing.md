@@ -103,15 +103,17 @@ sub, err := s.pubsub.Subscribe(
 )
 ```
 
-> **💧 Watermill Developer Note:** `messaging.Message` mirrors `watermill/message.Message` (`ID` ↔ `UUID`, `Payload`, `Metadata`, `Context`). Rays Watermill clones payloads and metadata at the boundary (`ToWatermillMessage` / `FromWatermillMessage`) so mutating a message after publish or inside a handler never races with the underlying broker. Returning `nil` from `messaging.HandlerFunc` causes Watermill to call `wm.Ack()`; returning a non-nil `Error` causes Watermill to run middlewares (such as `Retry` / `PoisonQueue`) and call `wm.Nack()`.
+> **💧 Watermill Developer Note:** `messaging.Message` mirrors `watermill/message.Message` (`ID` ↔ `UUID`, `Payload`, `Metadata`, `Context`). Rays Watermill clones payloads and metadata at the boundary (`ToWatermillMessage` / `FromWatermillMessage`) so mutating a message after publish or inside a handler never races with the underlying broker. Watermill's final `wm.Ack()` or `wm.Nack()` is determined by the **final result after router middlewares complete**: returning `nil` acknowledges the message, while returning a non-nil `Error` flows through any configured middlewares first (so a transient error recovered by `Retry`, or dead-lettered by `PoisonQueue`, ends in `Ack`, whereas an unhandled error results in `Nack`).
 
 ## Delivery Modes (`COMPETING` vs `BROADCAST`)
 
 Understanding delivery modes is essential when running more than one instance of your application.
 
+> **💡 In-Process vs Distributed Drivers:** The built-in default **`gochannel`** driver is strictly **in-process** — separate application processes cannot see each other's messages or share consumer groups. For cross-replica competing consumers or cross-process broadcast (such as distributed cache invalidation), configure a shared distributed driver (`redisstream`, `nats`, `kafka`, `amqp`, `sql`, `googlecloud`, or `aws` in `sns` mode).
+
 ### 1. Competing Consumers (`COMPETING` — Default)
 
-Think of competing consumers as a **team of cashiers working from a single line**. Each message is processed by **one** subscriber in a consumer group. If you deploy 5 replicas of `billing-service` in group `"billing"`, each order event is handled once — not 5 times.
+Think of competing consumers as a **team of cashiers working from a single line**. For each delivery, the consumer group routes the message to **one** worker replica rather than all replicas. If you deploy 5 replicas of `billing-service` in group `"billing"` on a distributed broker, each delivery goes to a single replica — not all 5. Because `Retry` or broker redelivery can still invoke a handler more than once for the same event (at-least-once delivery), design handlers to be **idempotent**.
 
 - Omitting delivery options defaults to `DeliveryModeValues.COMPETING`.
 - Use `messaging.WithConsumerGroup("billing")` to join a specific named group. Different groups (for example `"billing"` and `"analytics"`) each receive their own independent copy of every message, while replicas sharing the *same* group compete.
@@ -119,10 +121,10 @@ Think of competing consumers as a **team of cashiers working from a single line*
 
 ### 2. Broadcast Fan-Out (`BROADCAST`)
 
-Think of broadcast as a **PA loudspeaker announcement**. **Every** subscribing instance receives **every** message. This is the right mode for distributed cache invalidation, live feature-flag refreshes, or pushing updates to WebSocket gateways.
+Think of broadcast as a **PA loudspeaker announcement**. **Every** subscribing instance (within the process for `gochannel`, or across all connected replicas on a distributed broker) receives **every** message. This is the right mode for distributed cache invalidation, live feature-flag refreshes, or pushing updates to WebSocket gateways.
 
 - Enable with `messaging.WithBroadcast()` (or `messaging.WithDeliveryMode(messaging.DeliveryModeValues.BROADCAST)`).
-- Optionally pass `messaging.WithSubscriberID("node-eu-1")` to give ephemeral broadcast subscriptions a deterministic identifier; otherwise Rays Watermill generates a unique UUID automatically.
+- Optionally pass `messaging.WithSubscriberID("<unique-instance-id>")` to give ephemeral broadcast subscriptions a deterministic identifier; otherwise Rays Watermill generates a unique UUID automatically. **Important:** every independently receiving broadcast subscriber must use a **distinct** `SubscriberID` (reusing the same explicit ID across two instances in drivers such as `sql`, `googlecloud`, `amqp`, or `aws` SNS causes them to share one queue/subscription and split messages instead of broadcasting; omit the option to keep auto-generated unique UUIDs).
 - **Validation rule:** `WithBroadcast()` and `WithConsumerGroup(...)` are mutually exclusive — combining them fails immediately with `MessagingConfigError`.
 
 > **⚠️ Driver Constraints:** Queue-only transports (`aws` in `mode: sqs`, and `sql` with `postgres-queue` or `mysql-queue`) cannot perform fan-out broadcast or multiple independent consumer groups. They fail fast with `WatermillConfigError` rather than silently misdelivering messages. See the [Driver Capability Matrix](/rays-watermill/docs/7-drivers/#driver-capability-matrix).

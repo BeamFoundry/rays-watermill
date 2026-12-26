@@ -71,7 +71,7 @@ All tag values support Rays `${config.path}` and `${config.path:default}` placeh
 | `Topic` | Yes | — | Topic name to subscribe to (e.g. `Topic:"orders.created"` or `Topic:"${app.topics.orders}"`). |
 | `Broker` | No | `"default"` | Broker target passed to `MessagingProvider` (e.g. `"default"`, `"kafka:orders"`, `"redisstream:primary"`). |
 | `Group` | No | driver default | Competing consumer group name. Mutually exclusive with `Broadcast:"true"`. |
-| `Broadcast` | No | `"false"` | Set to `"true"` for fan-out delivery so every application instance receives every message. |
+| `Broadcast` | No | `"false"` | Set to `"true"` for fan-out delivery so every connected subscriber receives every message (requires a distributed driver for cross-process fan-out; `gochannel` is in-process only). |
 
 ### Supported Method Signatures
 

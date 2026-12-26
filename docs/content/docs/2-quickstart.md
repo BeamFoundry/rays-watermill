@@ -82,12 +82,17 @@ func (s *OrderService) CreateOrder(ctx context.Context, orderID string, total in
     })
 }
 
+// One-shot startup trigger that runs once ctx.Run() starts (after listeners are active)
+func (s *OrderService) PublishDemoOrder(_ struct{ ScheduledTask }) {
+    _ = s.CreateOrder(context.Background(), "ord-1001", 4900)
+}
+
 var _, _ = any(&OrderService{}).(Stereotype)
 ```
 
 ## 3. Bootstrap `main.go`
 
-Underscore-import `github.com/BeamFoundry/rays-watermill` in your `main.go`. This loads the default embedded `watermill.yaml`, registers the built-in `gochannel` driver, wires `MessagingProvider` / `PubSub` / `WatermillAccess`, and attaches the router lifecycle hooks.
+Underscore-import `github.com/BeamFoundry/rays-watermill` in your `main.go`. This loads the default embedded `watermill.yaml`, registers the built-in `gochannel` driver, wires `MessagingProvider` / `PubSub` / `WatermillAccess`, and attaches the router lifecycle hooks. Also register your application config filesystem via `ctx.AddConfigFS(...)` so your `application.yaml` overrides are loaded.
 
 ```go
 package main
@@ -107,13 +112,21 @@ import (
 func main() {
     ctx := rays.ApplicationContext()
 
+    // Load application YAML configs from ./config when present (or pass an embed.FS)
+    if stat, err := os.Stat("./config"); err == nil && stat.IsDir() {
+        if err := ctx.AddConfigFS(os.DirFS("./config")); err != nil {
+            err.LogErrorWithStackTrace()
+            os.Exit(1)
+        }
+    }
+
     if err := ctx.Initialize(); err != nil {
         err.LogErrorWithStackTrace()
         os.Exit(1)
     }
 
-    // Starts the managed Watermill router and blocks until SIGINT/SIGTERM,
-    // then gracefully drains active handlers and closes broker connections.
+    // Starts the managed Watermill router and ScheduledTasks (publishing the demo order),
+    // blocks until SIGINT/SIGTERM, then gracefully drains handlers and closes connections.
     ctx.Run()
 }
 ```
@@ -132,7 +145,7 @@ When you are ready to move from in-process `gochannel` to a distributed broker s
        _ "github.com/BeamFoundry/rays-watermill/pkg/drivers/redisstream"
    )
    ```
-2. Point `rays.watermill.primary` to it in `application.yaml`:
+2. Point `rays.watermill.primary` to it in `./config/application.yaml` (loaded by `ctx.AddConfigFS(...)` in Step 3):
    ```yaml
    rays:
      watermill:

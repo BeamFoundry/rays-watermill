@@ -8,7 +8,7 @@ By bringing Watermill into the IoC ecosystem, you can publish and consume messag
 
 ## Introduction and Architecture
 
-If you are new to Pub/Sub messaging, only five concepts matter: a **Message** (ID + payload + metadata + context), a **Topic** (named channel), a **Broker** (transport backend), **Ack/Nack** (returning `nil` acknowledges the message; returning an error negatively acknowledges it for retry or dead-lettering), and **Delivery Mode** (`COMPETING` load-balances across workers in a group; `BROADCAST` delivers every message to every subscriber).
+If you are new to Pub/Sub messaging, only five concepts matter: a **Message** (ID + payload + metadata + context), a **Topic** (named channel), a **Broker** (transport backend), **Ack/Nack** (returning `nil` acknowledges the message; returning an error negatively acknowledges it, allowing broker redelivery depending on the driver, or running `Retry` / `PoisonQueue` middlewares when configured), and **Delivery Mode** (`COMPETING` load-balances across workers in a group; `BROADCAST` delivers every message to every subscriber).
 
 **Rays Watermill** treats messaging as first-class IoC components:
 
@@ -97,7 +97,7 @@ func (n *OrderNotifications) OnOrderCreated(
     event OrderCreated,
 ) Error {
     n.logger.InfoContext(ctx, "Order received", "orderId", event.OrderID, "total", event.Total)
-    return nil // nil = Ack; non-nil error = Nack (triggers Retry / PoisonQueue)
+    return nil // nil = Ack; non-nil error = Nack (redelivery depends on driver; Retry/PoisonQueue require configuration)
 }
 
 var _, _ = any(&OrderNotifications{}).(Stereotype)
@@ -118,6 +118,7 @@ type OrderService struct {
 
     txManager   TransactionManager               `@:"Inject"`
     orderEvents messaging.TopicRef[OrderCreated] `@:"Topic{name=orders.created,afterCommit=true}"`
+    // Eagerly bound at Initialize(): requires blank-importing _ "github.com/BeamFoundry/rays-watermill/pkg/drivers/kafka" (see Messaging Drivers below)
     analytics   messaging.PublisherRef           `@:"Broker{kafka:analytics}"`
 }
 
@@ -264,7 +265,7 @@ import (
 
 ## OpenTelemetry Observability
 
-Add automatic W3C `TraceContext + Baggage` propagation, producer/consumer spans (`messaging.publish <topic>`, `messaging.process <topic>`), and `rays.messaging.*` metrics with a single blank import:
+Register automatic W3C `TraceContext + Baggage` propagation, producer/consumer spans (`messaging.publish <topic>`, `messaging.process <topic>`), and `rays.messaging.*` metrics with a single blank import:
 
 ```bash
 go get github.com/BeamFoundry/rays-watermill/pkg/contrib/otel
@@ -277,4 +278,6 @@ import (
 )
 ```
 
-Customize via `rays.watermill.otel.withoutMetrics` / `withoutTraces`, or register Rays Beams for `otelmetric.MeterProvider`, `oteltrace.TracerProvider`, and `propagation.TextMapPropagator` (falling back to global OTel providers and W3C `TraceContext + Baggage` propagation automatically).
+> **⚠️ Telemetry SDK Prerequisite:** Blank-importing `pkg/contrib/otel` registers the instrumentation and automatically defaults to W3C `TraceContext + Baggage` propagation when no global propagator is configured, but it does **not** install OpenTelemetry SDK providers or exporters. To export spans and metrics, configure OpenTelemetry SDK `TracerProvider` and `MeterProvider` instances with exporters (globally via `otel.SetTracerProvider` / `otel.SetMeterProvider`, or as Rays Beams).
+
+Customize via `rays.watermill.otel.withoutMetrics` / `withoutTraces` (set either to `true` to disable that signal).

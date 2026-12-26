@@ -26,6 +26,8 @@ import (
 
 That registers `OtelWatermillInstrument`, which implements both `WatermillPublisherDecorator` and `WatermillMiddleware`:
 
+> **⚠️ Telemetry SDK Prerequisite:** Blank-importing `pkg/contrib/otel` installs the messaging instrumentation and automatically defaults to W3C `TraceContext` + `Baggage` header propagation, but it does **not** configure OpenTelemetry SDK providers or exporters. To collect and export spans or metrics, configure OpenTelemetry SDK `TracerProvider` and `MeterProvider` instances with your desired exporters (either globally via `otel.SetTracerProvider` / `otel.SetMeterProvider`, or by registering them as Rays Beams); otherwise OpenTelemetry's default no-op global providers drop recorded spans and metrics.
+
 - **Providers via DI or Globals:** Optionally inject Rays Beams for `otelmetric.MeterProvider`, `oteltrace.TracerProvider`, and `propagation.TextMapPropagator`; any omitted provider automatically falls back to OpenTelemetry's global `otel.GetMeterProvider()` / `otel.GetTracerProvider()` / `otel.GetTextMapPropagator()`.
 - **Automatic W3C Propagation Fallback:** If no DI or global `TextMapPropagator` is configured (or the global propagator is a no-op with zero fields), `OtelWatermillInstrument` automatically defaults to W3C `TraceContext` + `Baggage` so `traceparent` metadata propagates out of the box.
 - **Per-Message Batch Propagation:** In `PublishBatch`, each message derives and injects trace context from its own `msg.Context()` rather than reusing the first message's context across the batch.
@@ -46,14 +48,14 @@ That registers `OtelWatermillInstrument`, which implements both `WatermillPublis
 
 ### YAML Configuration
 
-Both metrics and traces are enabled by default. Disable either via `application.yaml`:
+Both metrics and traces are enabled by default (`withoutMetrics: false`, `withoutTraces: false`). Set either flag to `true` in `application.yaml` to disable that signal:
 
 ```yaml
 rays:
   watermill:
     otel:
-      withoutMetrics: false
-      withoutTraces: false
+      withoutMetrics: false   # Set to true to disable rays.messaging.* metrics
+      withoutTraces: true     # Example: disable producer/consumer spans while keeping metrics
 ```
 
 For programmatic or unit-test construction outside the container, use `otel.NewOtelWatermillInstrument(mp, tp, prop, enableMetrics, enableTraces)`.
@@ -97,6 +99,7 @@ GetContainer().EnableScanning()
 _ = GetContainer().LoadConfigAt(map[string]any{
     "router": map[string]any{
         "middlewares": map[string]any{
+            "timeout": "5s",
             "retry": map[string]any{
                 "maxRetries":      2,
                 "initialInterval": "10ms",

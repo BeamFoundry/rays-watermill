@@ -26,7 +26,7 @@ import (
 
 - **`COMPETING` (default group):** Uses Watermill Google Cloud Pub/Sub's default subscription name derived from the topic, so all replicas pull from the same subscription.
 - **`COMPETING` (named `ConsumerGroup`):** Generates an unambiguous, collision-resistant subscription name encoding `(topic, "group", group)` as `<sanitized-topic>-<sanitized-group>-<16-hex-sha256>` capped at **255 characters** (Google Cloud Pub/Sub's limit).
-- **`BROADCAST`:** Generates an unambiguous per-instance subscription name encoding `(topic, "broadcast", subscriberID)` (using a random UUID when `WithSubscriberID` is omitted) capped at **255 characters**.
+- **`BROADCAST`:** Generates an unambiguous per-instance subscription name encoding `(topic, "broadcast", subscriberID)` capped at **255 characters**. Omit `WithSubscriberID` to receive a unique auto-generated UUID, or assign a **distinct** explicit `WithSubscriberID` to each independently receiving broadcast subscriber (two subscribers using the same explicit ID share one Pub/Sub subscription and split messages instead of broadcasting).
 
 > **💡 Collision-Safe Naming:** Because topic and group names can contain punctuation (like `.` or `-`) that sanitize to `-`, the driver appends a deterministic 16-hex SHA-256 digest of the length-prefixed original `(topic, kind, id)` tuple so distinct pairs like `("a-b", "c")` and `("a", "b-c")` never collide.
 
