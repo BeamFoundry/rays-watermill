@@ -21,14 +21,16 @@ var activeSubLocal = routine.NewThreadLocal[*RouterSubscription]()
 
 // RouterSubscription represents a single handler subscription registered on a [RouterManager].
 type RouterSubscription struct {
-	handler   *message.Handler
-	cancel    context.CancelFunc
-	onClose   func()
-	topic     string
-	callbacks sync.WaitGroup
-	stopOnce  sync.Once
-	mu        sync.Mutex
-	closed    bool
+	handler     *message.Handler
+	cancel      context.CancelFunc
+	onClose     func()
+	topic       string
+	callbacks   sync.WaitGroup
+	activeCount int
+	stopOnce    sync.Once
+	mu          sync.Mutex
+	closed      bool
+	stopped     bool
 }
 
 // Topic implements [messaging.Subscription].
@@ -40,6 +42,19 @@ func (s *RouterSubscription) setOnClose(fn func()) {
 	s.mu.Unlock()
 }
 
+func (s *RouterSubscription) fireOnCloseIfDrained() {
+	s.mu.Lock()
+	var onClose func()
+	if s.stopped && s.activeCount == 0 && s.onClose != nil {
+		onClose = s.onClose
+		s.onClose = nil
+	}
+	s.mu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
+}
+
 // Close stops this handler on the Watermill router and waits for in-flight callbacks
 // to finish (unless invoked from inside this subscription's own callback). Repeated
 // external calls all wait until in-flight callbacks have completed.
@@ -47,8 +62,6 @@ func (s *RouterSubscription) Close() Error {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
 		s.closed = true
-		onClose := s.onClose
-		s.onClose = nil
 		s.mu.Unlock()
 
 		s.handler.Stop()
@@ -56,9 +69,11 @@ func (s *RouterSubscription) Close() Error {
 			s.cancel()
 		}
 		<-s.handler.Stopped()
-		if onClose != nil {
-			onClose()
-		}
+
+		s.mu.Lock()
+		s.stopped = true
+		s.mu.Unlock()
+		s.fireOnCloseIfDrained()
 	})
 	if activeSubLocal.Get() != s {
 		s.callbacks.Wait()
@@ -314,9 +329,16 @@ func (m *RouterManager) addSubscription(
 				wm.Nack()
 				return nil
 			}
+			routerSub.activeCount++
 			routerSub.callbacks.Add(1)
 			routerSub.mu.Unlock()
-			defer routerSub.callbacks.Done()
+			defer func() {
+				routerSub.mu.Lock()
+				routerSub.activeCount--
+				routerSub.mu.Unlock()
+				routerSub.fireOnCloseIfDrained()
+				routerSub.callbacks.Done()
+			}()
 
 			activeSubLocal.Set(routerSub)
 			defer activeSubLocal.Remove()

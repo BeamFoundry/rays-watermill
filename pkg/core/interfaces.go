@@ -42,8 +42,10 @@ type WatermillSubscriberDecorator interface {
 // [message.Publisher], [message.Subscriber], and [watermill.LoggerAdapter] for callers
 // that require native Watermill APIs (e.g., CQRS, forwarder, or custom router handlers).
 //
-// Publishers and subscribers returned by [WatermillAccess] are non-closing views over
-// provider-owned resources; lifecycle closure is managed centrally by the provider.
+// Publishers and subscribers returned by [WatermillAccess] are scoped views over
+// provider-owned driver resources: closing a subscriber view cancels subscriptions opened
+// through that view without closing the underlying shared driver, and publisher view Close
+// is a no-op; driver lifecycle closure is managed centrally by the provider.
 //
 // Note: for managed subscriptions opened through [messaging.PubSub] / [messaging.Subscriber]
 // or declarative MessageListeners, register a [WatermillSubscriberDecorator] Beam rather than
@@ -66,6 +68,9 @@ type RetryMiddlewareConfig struct {
 
 // MiddlewareConfig configures built-in middlewares installed on the Watermill router.
 type MiddlewareConfig struct {
+	// PoisonQueueTopic enables the router-level PoisonQueue middleware targeting this topic
+	// on the default/primary broker. Multi-broker deployments requiring per-broker dead-letter
+	// isolation should leave this empty and register a custom [WatermillMiddleware].
 	PoisonQueueTopic string
 	Timeout          time.Duration
 	Retry            RetryMiddlewareConfig

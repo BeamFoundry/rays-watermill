@@ -144,12 +144,49 @@ func (p *nonClosingPublisher) Publish(topic string, messages ...*message.Message
 func (p *nonClosingPublisher) Close() error { return nil }
 
 type nonClosingSubscriber struct {
-	next message.Subscriber
+	next    message.Subscriber
+	cancels map[uint64]context.CancelFunc
+	nextID  uint64
+	mu      sync.Mutex
+	closed  bool
 }
 
+func newNonClosingSubscriber(next message.Subscriber) *nonClosingSubscriber {
+	return &nonClosingSubscriber{
+		next:    next,
+		cancels: make(map[uint64]context.CancelFunc),
+	}
+}
+
+//nolint:contextcheck // Fallback to background context when caller passes nil
 func (s *nonClosingSubscriber) Subscribe(ctx context.Context, topic string) (<-chan *message.Message, error) {
-	//nolint:wrapcheck // Transparently forwards underlying Watermill subscriber error
-	return s.next.Subscribe(ctx, topic)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil, NewWatermillError(messaging.MessagingClosedErrorName, "watermill subscriber view is closed")
+	}
+	subCtx, subCancel := context.WithCancel(ctx)
+	s.nextID++
+	id := s.nextID
+	s.cancels[id] = subCancel
+	s.mu.Unlock()
+
+	context.AfterFunc(subCtx, func() {
+		s.mu.Lock()
+		delete(s.cancels, id)
+		s.mu.Unlock()
+	})
+
+	ch, err := s.next.Subscribe(subCtx, topic)
+	if err != nil {
+		subCancel()
+		//nolint:wrapcheck // Transparently forwards underlying Watermill subscriber error
+		return nil, err
+	}
+	return ch, nil
 }
 
 func (s *nonClosingSubscriber) SubscribeInitialize(topic string) error {
@@ -160,7 +197,22 @@ func (s *nonClosingSubscriber) SubscribeInitialize(topic string) error {
 	return nil
 }
 
-func (s *nonClosingSubscriber) Close() error { return nil }
+func (s *nonClosingSubscriber) Close() error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	cancels := s.cancels
+	s.cancels = nil
+	s.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return nil
+}
 
 type watermillAccessAdapter struct {
 	provider *WatermillMessagingProvider
@@ -187,7 +239,7 @@ func (a *watermillAccessAdapter) Subscriber(name string, opts ...messaging.Subsc
 	if err != nil {
 		return nil, err
 	}
-	return &nonClosingSubscriber{next: sub}, nil
+	return newNonClosingSubscriber(sub), nil
 }
 
 func (a *watermillAccessAdapter) Logger() watermill.LoggerAdapter {

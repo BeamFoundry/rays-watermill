@@ -222,19 +222,22 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		rawPub, err := access.Publisher("default")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rawPub).NotTo(BeNil())
-		// Closing WatermillAccess publisher/subscriber views is a no-op and keeps provider handles live
+		// Closing WatermillAccess publisher/subscriber views cancels only that view's subscriptions
+		// and keeps shared provider handles live.
 		Expect(rawPub.Publish("access.noop", message.NewMessage("ap1", nil))).To(Succeed())
 		Expect(rawPub.Close()).To(Succeed())
 		rawSub, err := access.Subscriber("gochannel:primary", messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rawSub).NotTo(BeNil())
-		rawCtx, rawCancel := context.WithCancel(context.Background())
-		rawCh, rawSubErr := rawSub.Subscribe(rawCtx, "access.noop")
+		//nolint:staticcheck // Intentionally testing nil context fallback on WatermillAccess subscriber view
+		rawCh, rawSubErr := rawSub.Subscribe(nil, "access.noop")
 		Expect(rawSubErr).NotTo(HaveOccurred())
-		rawCancel()
-		Eventually(rawCh, 2*time.Second).Should(BeClosed())
 		Expect(rawSub.(message.SubscribeInitializer).SubscribeInitialize("access.noop")).To(Succeed())
 		Expect(rawSub.Close()).To(Succeed())
+		Expect(rawSub.Close()).To(Succeed()) // idempotent
+		Eventually(rawCh, 2*time.Second).Should(BeClosed())
+		_, rawSubErr = rawSub.Subscribe(context.Background(), "access.afterclose")
+		Expect(rawSubErr).To(HaveOccurred())
 		_, err = access.Subscriber("default", messaging.WithBroadcast(), messaging.WithConsumerGroup("bad"))
 		Expect(err).To(HaveOccurred())
 
@@ -422,13 +425,16 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Eventually(closeDone2, 2*time.Second).Should(BeClosed())
 		Expect(callbackDone.Load()).To(BeTrue())
 
-		// Self-close from inside a subscription callback does not deadlock,
-		// while a subsequent external Close still waits for the callback to finish.
+		// Self-close from inside a subscription callback does not deadlock, keeps the draining
+		// subscription tracked on its broker handle until the callback exits, and makes both
+		// direct Close() and broker-handle Close() wait for callback completion.
+		psDrainHandle, err := prov.Provide("default")
+		Expect(err).NotTo(HaveOccurred())
 		var selfSub messaging.Subscription
 		selfClosed := make(chan struct{})
 		releaseSelf := make(chan struct{})
 		var selfDone atomic.Bool
-		selfSub, err = ps3.Subscribe(context.Background(), "self.close", func(context.Context, *messaging.Message) Error {
+		selfSub, err = psDrainHandle.Subscribe(context.Background(), "self.close", func(context.Context, *messaging.Message) Error {
 			Expect(selfSub.Close()).To(Succeed())
 			close(selfClosed)
 			<-releaseSelf
@@ -436,18 +442,20 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 			return nil
 		}, messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
-		Expect(ps3.Publish(context.Background(), "self.close", messaging.NewMessage("sc1", nil))).To(Succeed())
+		Expect(psDrainHandle.Publish(context.Background(), "self.close", messaging.NewMessage("sc1", nil))).To(Succeed())
 		Eventually(selfClosed, 2*time.Second).Should(BeClosed())
-		extCloseDone := make(chan struct{})
+		Expect(router.ActiveSubscriptionCount(psDrainHandle.(*router.WatermillBrokerPubSub))).To(Equal(1))
+		handleCloseDone := make(chan struct{})
 		go func() {
 			defer GinkgoRecover()
-			Expect(selfSub.Close()).To(Succeed())
-			close(extCloseDone)
+			Expect(psDrainHandle.Close()).To(Succeed())
+			close(handleCloseDone)
 		}()
-		Consistently(extCloseDone, 30*time.Millisecond).ShouldNot(BeClosed())
+		Consistently(handleCloseDone, 30*time.Millisecond).ShouldNot(BeClosed())
 		close(releaseSelf)
-		Eventually(extCloseDone, 2*time.Second).Should(BeClosed())
+		Eventually(handleCloseDone, 2*time.Second).Should(BeClosed())
 		Expect(selfDone.Load()).To(BeTrue())
+		Expect(router.ActiveSubscriptionCount(psDrainHandle.(*router.WatermillBrokerPubSub))).To(Equal(0))
 
 		// Start when already started is a no-op
 		Expect(prov.RouterManager().Start(context.Background())).To(Succeed())
@@ -723,8 +731,8 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Expect(pCanceled.Close()).To(Succeed())
 		Expect(pGuard.Close()).To(Succeed())
 
-		// WatermillAccess Subscriber forwards SubscribeInitialize when underlying subscriber supports it
-		initSub := &initStubPubSub{}
+		// WatermillAccess Subscriber forwards SubscribeInitialize and propagates underlying Subscribe errors
+		initSub := &initStubPubSub{subErr: errors.New("access sub err")}
 		pInit, err := router.NewWatermillMessagingProvider(
 			&router.ProviderConfig{Primary: "stub", Router: DefaultRouterConfig()},
 			map[string]WatermillDriverEngine{"stub": &stubEngine{pub: initSub, sub: initSub}},
@@ -735,6 +743,8 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(accSub.(message.SubscribeInitializer).SubscribeInitialize("init.topic")).To(Succeed())
 		Expect(initSub.initTopic).To(Equal("init.topic"))
+		_, accSubErr := accSub.Subscribe(context.Background(), "init.topic")
+		Expect(accSubErr).To(HaveOccurred())
 		Expect(accSub.Close()).To(Succeed())
 		Expect(pInit.Close()).To(Succeed())
 
