@@ -1,0 +1,30 @@
+name: Codecov
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Run tests with 100% coverage enforcement
+        run: make test
+
+      - name: Upload results to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: BeamFoundry/rays-watermill
+          files: coverprofile.out,pkg/drivers/redisstream/coverprofile.out,pkg/drivers/nats/coverprofile.out,pkg/drivers/kafka/coverprofile.out,pkg/drivers/amqp/coverprofile.out,pkg/drivers/sql/coverprofile.out,pkg/drivers/googlecloud/coverprofile.out,pkg/drivers/aws/coverprofile.out,pkg/contrib/otel/coverprofile.out

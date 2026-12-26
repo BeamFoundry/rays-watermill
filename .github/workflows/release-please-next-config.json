@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "packages": {
+    ".": {
+      "release-type": "go",
+      "include-component-in-tag": false,
+      "versioning": "prerelease",
+      "prerelease": true,
+      "prerelease-type": "rc.1",
+      "draft": true,
+      "skip-changelog": true,
+      "bump-minor-pre-major": true,
+      "bump-patch-for-minor-pre-major": true,
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "pkg/contrib/otel/go.mod"
+        },
+        {
+          "type": "generic",
+          "path": "pkg/drivers/amqp/go.mod"
+        },
+        {
+          "type": "generic",
+          "path": "pkg/drivers/aws/go.mod"
+        },
+        {
+          "type": "generic",
+          "path": "pkg/drivers/googlecloud/go.mod"
+        },
+        {
+          "type": "generic",
+          "path": "pkg/drivers/kafka/go.mod"
+        },
+        {
+          "type": "generic",
+          "path": "pkg/drivers/nats/go.mod"
+        },
+        {
+          "type": "generic",
+          "path": "pkg/drivers/redisstream/go.mod"
+        },
+        {
+          "type": "generic",
+          "path": "pkg/drivers/sql/go.mod"
+        }
+      ]
+    }
+  }
+}
