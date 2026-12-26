@@ -146,14 +146,22 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 	}
 	cfg := e.props.configFor(instance)
 	queuePrefix := cfg.queueGroupPrefix
-	if opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST {
-		queuePrefix = ""
-	} else if opts.ConsumerGroup != "" {
-		queuePrefix = opts.ConsumerGroup
-	}
 	subCount := cfg.subscribersCount
 	if subCount <= 0 {
 		subCount = 1
+	}
+	if opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST {
+		// Force a single ungrouped subscription in BROADCAST mode so one logical
+		// broadcast subscriber does not receive duplicate copies per worker.
+		queuePrefix = ""
+		subCount = 1
+	} else {
+		if opts.ConsumerGroup != "" {
+			queuePrefix = opts.ConsumerGroup
+		}
+		if queuePrefix == "" {
+			queuePrefix = "rays-" + instance
+		}
 	}
 	ackWait := cfg.ackWaitTimeout
 	if ackWait <= 0 {

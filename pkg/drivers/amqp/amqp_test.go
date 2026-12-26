@@ -140,6 +140,9 @@ var _ = Describe("AMQP Driver", func() {
 
 		_, err = engine.Subscriber("primary", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
+		Expect(subCfg.Queue.Durable).To(BeTrue())
+		Expect(subCfg.Queue.GenerateName("orders")).To(Equal("orders"))
+		Expect(subCfg.Exchange.GenerateName("orders")).To(Equal(pubCfg.Exchange.GenerateName("orders")))
 
 		pubErr = errors.New("pub err")
 		_, err = engine.Publisher("primary", watermill.NopLogger{})

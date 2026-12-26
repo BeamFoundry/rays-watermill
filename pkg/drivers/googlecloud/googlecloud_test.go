@@ -3,6 +3,7 @@ package googlecloud_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ThreeDotsLabs/watermill"
@@ -125,14 +126,29 @@ var _ = Describe("GoogleCloud Pub/Sub Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		_, err = engine.Subscriber("primary", bcNamed, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(subCfg.GenerateSubscriptionName("events")).To(Equal("events-pod-9"))
+		bcName := subCfg.GenerateSubscriptionName("events.v1")
+		Expect(bcName).To(HavePrefix("events-v1-pod-9-"))
 
-		// COMPETING with consumer group
-		cgOpts, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("workers"))
+		// COMPETING with consumer group: unambiguous encoding prevents (a-b, c) == (a, b-c) collisions
+		cgC, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("c"))
 		Expect(err).NotTo(HaveOccurred())
-		_, err = engine.Subscriber("primary", cgOpts, watermill.NopLogger{})
+		_, err = engine.Subscriber("primary", cgC, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(subCfg.GenerateSubscriptionName("events")).To(Equal("events-workers"))
+		subName1 := subCfg.GenerateSubscriptionName("a-b")
+
+		cgBC, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("b-c"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = engine.Subscriber("primary", cgBC, watermill.NopLogger{})
+		Expect(err).NotTo(HaveOccurred())
+		subName2 := subCfg.GenerateSubscriptionName("a")
+		Expect(subName1).NotTo(Equal(subName2))
+
+		// Long topic/group stays capped at 255 characters without colliding
+		longSub1 := subCfg.GenerateSubscriptionName(strings.Repeat("t", 250) + "1")
+		longSub2 := subCfg.GenerateSubscriptionName(strings.Repeat("t", 250) + "2")
+		Expect(longSub1).To(HaveLen(255))
+		Expect(longSub2).To(HaveLen(255))
+		Expect(longSub1).NotTo(Equal(longSub2))
 
 		pubErr = errors.New("pub err")
 		_, err = engine.Publisher("primary", watermill.NopLogger{})

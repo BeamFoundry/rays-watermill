@@ -3,7 +3,9 @@ package sql_test
 import (
 	"context"
 	stdsql "database/sql"
+	"database/sql/driver"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +36,21 @@ func (noopPubSub) Subscribe(context.Context, string) (<-chan *message.Message, e
 }
 func (noopPubSub) Close() error { return nil }
 
+type trackingConnector struct {
+	closed atomic.Int32
+}
+
+func (c *trackingConnector) Connect(context.Context) (driver.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+func (c *trackingConnector) Driver() driver.Driver { return nil }
+
+func (c *trackingConnector) Close() error {
+	c.closed.Add(1)
+	return nil
+}
+
 type testOverride struct {
 	Component
 	pubCalled bool
@@ -55,21 +72,25 @@ func (p *testDBProvider) SQLDB(_ string) (*stdsql.DB, Error) {
 }
 
 var _ = Describe("SQL Driver", func() {
-	It("covers real constructors, schema adapters, SQLDBProvider, broadcast groups, and errors", func() {
-		// Real Watermill constructors succeed with a non-nil *stdsql.DB stub (no query until Publish/Subscribe)
-		stubDB := &stdsql.DB{}
+	It("covers real constructors, schema validation, owned pool cleanup, SQLDBProvider, broadcast groups, and errors", func() {
+		// Real Watermill constructors succeed with a SQLDBProvider-supplied pool and leave it open on Close
+		provConn := &trackingConnector{}
+		provDB := stdsql.OpenDB(provConn)
+		defer func() { Expect(provDB.Close()).To(Succeed()) }()
+
 		engReal := sql.NewEngine(
 			nil,
 			OptionalEmpty[sql.SQLConfigOverride](),
-			OptionalOf[sql.SQLDBProvider](&testDBProvider{db: stubDB}),
+			OptionalOf[sql.SQLDBProvider](&testDBProvider{db: provDB}),
 		)
 		pubReal, err := engReal.Publisher("", watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pubReal).NotTo(BeNil())
+		Expect(pubReal.Close()).To(Succeed())
 
 		subReal, err := engReal.Subscriber("", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(subReal).NotTo(BeNil())
+		Expect(subReal.Close()).To(Succeed())
+		Expect(provConn.closed.Load()).To(Equal(int32(0)))
 
 		// Missing DB provider & empty driver/dsn fails with config error
 		engNoDB := sql.NewEngine(nil, OptionalEmpty[sql.SQLConfigOverride](), OptionalEmpty[sql.SQLDBProvider]())
@@ -89,13 +110,15 @@ var _ = Describe("SQL Driver", func() {
 		var pubCfg wmsql.PublisherConfig
 		var subCfg wmsql.SubscriberConfig
 		var openErr, pubErr, subErr error
+		var lastOwnedConn *trackingConnector
 
 		restore := sql.SetFactories(
 			func(_, _ string) (*stdsql.DB, error) {
 				if openErr != nil {
 					return nil, openErr
 				}
-				return stubDB, nil
+				lastOwnedConn = &trackingConnector{}
+				return stdsql.OpenDB(lastOwnedConn), nil
 			},
 			func(_ wmsql.ContextExecutor, cfg wmsql.PublisherConfig, _ watermill.LoggerAdapter) (message.Publisher, error) {
 				pubCfg = cfg
@@ -129,6 +152,12 @@ var _ = Describe("SQL Driver", func() {
 					"dsn":           "postgres://localhost/db",
 					"schemaAdapter": "postgres-queue",
 				},
+				"pgqgroup": map[string]any{
+					"driver":        "postgres",
+					"dsn":           "postgres://localhost/db",
+					"schemaAdapter": "postgres-queue",
+					"consumerGroup": "bad-queue-group",
+				},
 				"my": map[string]any{
 					"driver":        "mysql",
 					"dsn":           "user:pass@/db",
@@ -157,8 +186,12 @@ var _ = Describe("SQL Driver", func() {
 
 		engine := GetBeamDefaultInstance[WatermillDriverEngine]()
 		for _, inst := range []string{"primary", "pgq", "my", "myq", "missing"} {
-			_, err = engine.Publisher(inst, watermill.NopLogger{})
-			Expect(err).NotTo(HaveOccurred())
+			p, pErr := engine.Publisher(inst, watermill.NopLogger{})
+			Expect(pErr).NotTo(HaveOccurred())
+			Expect(p.Publish("t", message.NewMessage("1", nil))).To(Succeed())
+			ownedConn := lastOwnedConn
+			Expect(p.Close()).To(Succeed())
+			Expect(ownedConn.closed.Load()).To(Equal(int32(1)))
 		}
 		Expect(pubCfg.AutoInitializeSchema).To(BeTrue())
 		Expect(ov.pubCalled).To(BeTrue())
@@ -169,30 +202,56 @@ var _ = Describe("SQL Driver", func() {
 		_, err = engine.Subscriber("badschema", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
 		Expect(err).To(HaveOccurred())
 
-		// BROADCAST auto-UUID and explicit SubscriberID + default pollInterval on pgq
+		// Queue schema allows empty-group competing delivery and closes owned pool on Close
+		qSub, err := engine.Subscriber("pgq", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subCfg.ConsumerGroup).To(BeEmpty())
+		Expect(subCfg.PollInterval).To(Equal(time.Second))
+		_, subCallErr := qSub.Subscribe(context.Background(), "t")
+		Expect(subCallErr).NotTo(HaveOccurred())
+		qOwned := lastOwnedConn
+		Expect(qSub.Close()).To(Succeed())
+		Expect(qOwned.closed.Load()).To(Equal(int32(1)))
+
+		// Queue schema rejects BROADCAST, explicit ConsumerGroup, and configured consumerGroup
 		bcAuto, err := messaging.ApplySubscribeOptions(messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
 		_, err = engine.Subscriber("pgq", bcAuto, watermill.NopLogger{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(WatermillConfigErrorName))
+
+		cgOpts, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("orders"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = engine.Subscriber("pgq", cgOpts, watermill.NopLogger{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(WatermillConfigErrorName))
+
+		_, err = engine.Subscriber("pgqgroup", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(WatermillConfigErrorName))
+
+		// Group-capable schema supports BROADCAST auto-UUID, named SubscriberID, and explicit ConsumerGroup
+		sAuto, err := engine.Subscriber("my", bcAuto, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(subCfg.ConsumerGroup).To(HavePrefix("rays-broadcast-"))
 		Expect(subCfg.PollInterval).To(Equal(time.Second))
 		Expect(ov.subCalled).To(BeTrue())
+		Expect(sAuto.Close()).To(Succeed())
 
 		bcNamed, err := messaging.ApplySubscribeOptions(messaging.WithBroadcast(), messaging.WithSubscriberID("pod-7"))
 		Expect(err).NotTo(HaveOccurred())
-		_, err = engine.Subscriber("primary", bcNamed, watermill.NopLogger{})
+		sNamed, err := engine.Subscriber("primary", bcNamed, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(subCfg.ConsumerGroup).To(Equal("rays-broadcast-pod-7"))
 		Expect(subCfg.PollInterval).To(Equal(2 * time.Second))
+		Expect(sNamed.Close()).To(Succeed())
 
-		// COMPETING explicit consumer group
-		cgOpts, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("orders"))
-		Expect(err).NotTo(HaveOccurred())
-		_, err = engine.Subscriber("primary", cgOpts, watermill.NopLogger{})
+		sCG, err := engine.Subscriber("primary", cgOpts, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(subCfg.ConsumerGroup).To(Equal("orders"))
+		Expect(sCG.Close()).To(Succeed())
 
-		// openSQLDB, newSQLPublisher, newSQLSubscriber errors
+		// openSQLDB, newSQLPublisher, newSQLSubscriber errors close owned pools on failure
 		openErr = errors.New("open failed")
 		_, err = engine.Publisher("primary", watermill.NopLogger{})
 		Expect(err).To(HaveOccurred())
@@ -201,10 +260,12 @@ var _ = Describe("SQL Driver", func() {
 		pubErr = errors.New("pub failed")
 		_, err = engine.Publisher("primary", watermill.NopLogger{})
 		Expect(err).To(HaveOccurred())
+		Expect(lastOwnedConn.closed.Load()).To(Equal(int32(1)))
 		pubErr = nil
 
 		subErr = errors.New("sub failed")
 		_, err = engine.Subscriber("primary", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
 		Expect(err).To(HaveOccurred())
+		Expect(lastOwnedConn.closed.Load()).To(Equal(int32(1)))
 	})
 })

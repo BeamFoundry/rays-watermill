@@ -18,6 +18,7 @@ import (
 // RouterSubscription represents a single handler subscription registered on a [RouterManager].
 type RouterSubscription struct {
 	handler *message.Handler
+	cancel  context.CancelFunc
 	topic   string
 	closed  atomic.Bool
 }
@@ -31,22 +32,53 @@ func (s *RouterSubscription) Close() Error {
 		return nil
 	}
 	s.handler.Stop()
+	if s.cancel != nil {
+		s.cancel()
+	}
 	<-s.handler.Stopped()
+	return nil
+}
+
+type preOpenedSubscriber struct {
+	ch     <-chan *message.Message
+	cancel context.CancelFunc
+	once   sync.Once
+}
+
+func (s *preOpenedSubscriber) Subscribe(ctx context.Context, _ string) (<-chan *message.Message, error) {
+	go func() {
+		<-ctx.Done()
+		s.once.Do(s.cancel)
+	}()
+	return s.ch, nil
+}
+
+func (s *preOpenedSubscriber) Close() error {
+	s.once.Do(s.cancel)
 	return nil
 }
 
 // RouterManager owns a Watermill [*message.Router], its middlewares, dynamic handler
 // subscriptions, and lifecycle coordination.
 type RouterManager struct {
-	router     *message.Router
-	logger     watermill.LoggerAdapter
-	runErr     error
-	done       chan struct{}
-	cancel     context.CancelFunc
-	handlerSeq atomic.Uint64
-	mu         sync.Mutex
-	started    bool
-	closed     bool
+	logger            watermill.LoggerAdapter
+	poisonQueuePub    message.Publisher
+	router            *message.Router
+	runErr            error
+	startErr          Error
+	done              chan struct{}
+	readyCh           chan struct{}
+	closedCh          chan struct{}
+	cancel            context.CancelFunc
+	customMiddlewares []WatermillMiddleware
+	cfg               RouterConfig
+	handlerSeq        atomic.Uint64
+	closeOnce         sync.Once
+	mu                sync.Mutex
+	starting          bool
+	ready             bool
+	startedOnce       bool
+	closed            bool
 }
 
 var (
@@ -66,47 +98,68 @@ func NewRouterManager(
 	if logger == nil {
 		logger = watermill.NopLogger{}
 	}
+	mgr := &RouterManager{
+		cfg:               cfg,
+		logger:            logger,
+		poisonQueuePub:    poisonQueuePub,
+		customMiddlewares: append([]WatermillMiddleware(nil), customMiddlewares...),
+		done:              make(chan struct{}),
+		closedCh:          make(chan struct{}),
+	}
+	r, err := mgr.buildRouter()
+	if err != nil {
+		return nil, err
+	}
+	mgr.router = r
+	return mgr, nil
+}
+
+func (m *RouterManager) buildRouter() (*message.Router, Error) {
 	r, err := createRouter(message.RouterConfig{
-		CloseTimeout: cfg.CloseTimeout,
-	}, logger)
+		CloseTimeout: m.cfg.CloseTimeout,
+	}, m.logger)
 	if err != nil {
 		return nil, NewWatermillWrappedError(WatermillRouterErrorName, err)
 	}
 
-	if cfg.Middlewares.CorrelationID {
+	// Watermill executes middlewares in registration order (first added is outermost):
+	// CorrelationID -> PoisonQueue -> Retry -> Timeout -> Recoverer -> custom middlewares.
+	// This ensures panics become errors before Retry/PoisonQueue, and retries complete
+	// before PoisonQueue dead-letters a terminal failure.
+	if m.cfg.Middlewares.CorrelationID {
 		r.AddMiddleware(middleware.CorrelationID)
 	}
-	if cfg.Middlewares.Recoverer {
-		r.AddMiddleware(middleware.Recoverer)
-	}
-	if cfg.Middlewares.Timeout > 0 {
-		r.AddMiddleware(middleware.Timeout(cfg.Middlewares.Timeout))
-	}
-	if cfg.Middlewares.Retry.MaxRetries > 0 {
-		retryMw := middleware.Retry{
-			MaxRetries:      cfg.Middlewares.Retry.MaxRetries,
-			InitialInterval: cfg.Middlewares.Retry.InitialInterval,
-			MaxInterval:     cfg.Middlewares.Retry.MaxInterval,
-			Multiplier:      cfg.Middlewares.Retry.Multiplier,
-			Logger:          logger,
-		}
-		r.AddMiddleware(retryMw.Middleware)
-	}
-	if cfg.Middlewares.PoisonQueueTopic != "" {
-		if poisonQueuePub == nil {
+	if m.cfg.Middlewares.PoisonQueueTopic != "" {
+		if m.poisonQueuePub == nil {
 			return nil, NewWatermillError(
 				WatermillConfigErrorName,
 				"poisonQueue.topic is configured but no publisher is available",
-				"topic", cfg.Middlewares.PoisonQueueTopic,
+				"topic", m.cfg.Middlewares.PoisonQueueTopic,
 			)
 		}
-		pq, pqErr := createPoisonQueue(poisonQueuePub, cfg.Middlewares.PoisonQueueTopic)
+		pq, pqErr := createPoisonQueue(m.poisonQueuePub, m.cfg.Middlewares.PoisonQueueTopic)
 		if pqErr != nil {
 			return nil, NewWatermillWrappedError(WatermillRouterErrorName, pqErr)
 		}
 		r.AddMiddleware(pq)
 	}
-	for _, cm := range customMiddlewares {
+	if m.cfg.Middlewares.Retry.MaxRetries > 0 {
+		retryMw := middleware.Retry{
+			MaxRetries:      m.cfg.Middlewares.Retry.MaxRetries,
+			InitialInterval: m.cfg.Middlewares.Retry.InitialInterval,
+			MaxInterval:     m.cfg.Middlewares.Retry.MaxInterval,
+			Multiplier:      m.cfg.Middlewares.Retry.Multiplier,
+			Logger:          m.logger,
+		}
+		r.AddMiddleware(retryMw.Middleware)
+	}
+	if m.cfg.Middlewares.Timeout > 0 {
+		r.AddMiddleware(middleware.Timeout(m.cfg.Middlewares.Timeout))
+	}
+	if m.cfg.Middlewares.Recoverer {
+		r.AddMiddleware(middleware.Recoverer)
+	}
+	for _, cm := range m.customMiddlewares {
 		if cm == nil {
 			continue
 		}
@@ -114,21 +167,18 @@ func NewRouterManager(
 			r.AddMiddleware(mw)
 		}
 	}
-
-	return &RouterManager{
-		router: r,
-		logger: logger,
-		done:   make(chan struct{}),
-	}, nil
+	return r, nil
 }
 
-// Router returns the underlying Watermill [*message.Router].
+// Router returns the currently active underlying Watermill [*message.Router].
 func (m *RouterManager) Router() *message.Router {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	return m.router
 }
 
 // AddSubscription registers a consumer handler for topic on sub and ensures the handler
-// is running immediately when the router is started (or lazy-starts the router).
+// is running immediately when the router is started (or lazy-starts/recreates the router).
 //
 //nolint:contextcheck // Fallback to background context when caller passes nil
 func (m *RouterManager) AddSubscription(
@@ -147,51 +197,67 @@ func (m *RouterManager) AddSubscription(
 		return nil, NewWatermillError(WatermillConfigErrorName, "handler cannot be nil", "topic", topic)
 	}
 
+	runCtx := ctx
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+
+	if err := m.Start(runCtx); err != nil {
+		return nil, err
+	}
+
+	// Pre-subscribe before registering on the Watermill router so a Subscribe failure
+	// never leaves an unstarted handler trapped inside the router.
+	subCtx, subCancel := context.WithCancel(runCtx)
+	msgsCh, subErr := sub.Subscribe(subCtx, topic)
+	if subErr != nil {
+		subCancel()
+		return nil, NewWatermillWrappedError(WatermillRouterErrorName, subErr, "topic", topic)
+	}
+
+	preOpened := &preOpenedSubscriber{
+		ch:     msgsCh,
+		cancel: subCancel,
+	}
+
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
+		subCancel()
 		return nil, NewWatermillError(WatermillRouterErrorName, "watermill router is closed")
 	}
-
+	r := m.router
 	seq := m.handlerSeq.Add(1)
 	handlerName := fmt.Sprintf("rays.sub.%s.%d", topic, seq)
 
-	wmHandler := m.router.AddConsumerHandler(
+	wmHandler := r.AddConsumerHandler(
 		handlerName,
 		topic,
-		sub,
+		preOpened,
 		func(wm *message.Message) error {
 			rm := FromWatermillMessage(wm)
 			return handler(rm.Context(), rm)
 		},
 	)
-
-	alreadyStarted := m.started
 	m.mu.Unlock()
 
-	if !alreadyStarted {
-		if err := m.Start(ctx); err != nil {
-			return nil, err
-		}
-	} else {
-		runCtx := ctx
-		if runCtx == nil {
-			runCtx = context.Background()
-		}
-		if err := m.router.RunHandlers(runCtx); err != nil {
-			return nil, NewWatermillWrappedError(WatermillRouterErrorName, err, "topic", topic)
-		}
+	if err := r.RunHandlers(runCtx); err != nil {
+		subCancel()
+		return nil, NewWatermillWrappedError(WatermillRouterErrorName, err, "topic", topic)
 	}
 
 	<-wmHandler.Started()
 	return &RouterSubscription{
 		handler: wmHandler,
+		cancel:  subCancel,
 		topic:   topic,
 	}, nil
 }
 
 // Start launches the underlying Watermill router in a background goroutine and waits
-// until it signals readiness. Subsequent calls after Start are idempotent no-ops.
+// until it signals readiness. Concurrent callers wait on the same startup attempt;
+// if a previous router terminated after its last handler stopped, Start replaces it
+// with a fresh router instance.
 //
 //nolint:contextcheck // Fallback to background context when caller passes nil
 func (m *RouterManager) Start(ctx context.Context) Error {
@@ -200,50 +266,88 @@ func (m *RouterManager) Start(ctx context.Context) Error {
 		m.mu.Unlock()
 		return NewWatermillError(WatermillRouterErrorName, "watermill router is closed")
 	}
-	if m.started {
+	if m.ready && !m.router.IsClosed() {
 		m.mu.Unlock()
 		return nil
+	}
+	if m.starting {
+		readyCh := m.readyCh
+		m.mu.Unlock()
+		<-readyCh
+		m.mu.Lock()
+		err := m.startErr
+		m.mu.Unlock()
+		return err
+	}
+	if m.router.IsClosed() {
+		newR, err := m.buildRouter()
+		if err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		m.router = newR
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	r := m.router
+	done := make(chan struct{})
+	readyCh := make(chan struct{})
 	m.cancel = cancel
-	m.started = true
+	m.done = done
+	m.readyCh = readyCh
+	m.starting = true
+	m.startedOnce = true
+	m.ready = false
+	m.startErr = nil
+	m.runErr = nil
 	m.mu.Unlock()
 
 	go func() {
-		err := m.router.Run(runCtx)
+		err := r.Run(runCtx)
 		m.mu.Lock()
 		m.runErr = err
 		m.mu.Unlock()
-		close(m.done)
+		close(done)
 	}()
 
 	select {
-	case <-m.router.Running():
-		return nil
-	case <-m.done:
+	case <-r.Running():
 		m.mu.Lock()
-		err := m.runErr
+		m.ready = true
+		m.starting = false
 		m.mu.Unlock()
-		return NewWatermillWrappedError(WatermillRouterErrorName, err)
+		close(readyCh)
+		return nil
+	case <-done:
+		m.mu.Lock()
+		var startErr Error
+		if m.runErr != nil {
+			startErr = NewWatermillWrappedError(WatermillRouterErrorName, m.runErr)
+		}
+		m.startErr = startErr
+		m.starting = false
+		m.mu.Unlock()
+		close(readyCh)
+		return startErr
 	}
 }
 
-// Wait blocks until the router shuts down (if started).
+// Wait blocks until the [RouterManager] is closed (if it has been started).
 func (m *RouterManager) Wait() {
 	m.mu.Lock()
-	started := m.started
-	done := m.done
+	started := m.startedOnce
+	closedCh := m.closedCh
 	m.mu.Unlock()
 	if !started {
 		return
 	}
-	<-done
+	<-closedCh
 }
 
-// Close gracefully closes the Watermill router and waits for its run loop to exit.
+// Close gracefully closes the Watermill router before canceling its parent context
+// and waits for the router run loop to exit.
 func (m *RouterManager) Close() Error {
 	m.mu.Lock()
 	if m.closed {
@@ -251,10 +355,11 @@ func (m *RouterManager) Close() Error {
 		return nil
 	}
 	m.closed = true
-	started := m.started
+	r := m.router
+	started := m.startedOnce
 	cancel := m.cancel
 	done := m.done
-	alreadyExited := false
+	alreadyExited := !started
 	if started {
 		select {
 		case <-done:
@@ -264,18 +369,21 @@ func (m *RouterManager) Close() Error {
 	}
 	m.mu.Unlock()
 
+	defer m.closeOnce.Do(func() { close(m.closedCh) })
+
+	if alreadyExited {
+		if cancel != nil {
+			cancel()
+		}
+		return nil
+	}
+	closeErr := r.Close()
 	if cancel != nil {
 		cancel()
 	}
-	if alreadyExited {
-		return nil
-	}
-	err := m.router.Close()
-	if started {
-		<-done
-	}
-	if err != nil {
-		return NewWatermillWrappedError(WatermillRouterErrorName, err)
+	<-done
+	if closeErr != nil {
+		return NewWatermillWrappedError(WatermillRouterErrorName, closeErr)
 	}
 	return nil
 }

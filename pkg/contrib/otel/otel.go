@@ -9,6 +9,7 @@ package otel
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -131,6 +132,12 @@ func (o *OtelWatermillInstrument) initInstruments(
 ) Error {
 	if prop == nil {
 		prop = otel.GetTextMapPropagator()
+		if len(prop.Fields()) == 0 {
+			prop = propagation.NewCompositeTextMapPropagator(
+				propagation.TraceContext{},
+				propagation.Baggage{},
+			)
+		}
 	}
 	o.propagator = prop
 
@@ -222,20 +229,33 @@ func (o *OtelWatermillInstrument) Middleware() message.HandlerMiddleware {
 			msg.SetContext(ctx)
 
 			start := time.Now()
-			out, err := next(msg)
-			elapsed := time.Since(start).Seconds()
-
-			if o.metricsEnabled {
-				o.consumed.Add(ctx, 1, otelmetric.WithAttributes(attrs...))
-				o.subDuration.Record(ctx, elapsed, otelmetric.WithAttributes(attrs...))
-				if err != nil {
-					o.consumeErrors.Add(ctx, 1, otelmetric.WithAttributes(attrs...))
+			var handlerErr error
+			defer func() {
+				elapsed := time.Since(start).Seconds()
+				recovered := recover()
+				failed := handlerErr != nil || recovered != nil
+				if o.metricsEnabled {
+					o.consumed.Add(ctx, 1, otelmetric.WithAttributes(attrs...))
+					o.subDuration.Record(ctx, elapsed, otelmetric.WithAttributes(attrs...))
+					if failed {
+						o.consumeErrors.Add(ctx, 1, otelmetric.WithAttributes(attrs...))
+					}
 				}
-			}
-			if span != nil && err != nil {
-				span.RecordError(err)
-				span.SetStatus(codes.Error, err.Error())
-			}
+				if span != nil && failed {
+					recordErr := handlerErr
+					if recovered != nil {
+						recordErr = fmt.Errorf("panic: %v", recovered)
+					}
+					span.RecordError(recordErr)
+					span.SetStatus(codes.Error, recordErr.Error())
+				}
+				if recovered != nil {
+					panic(recovered)
+				}
+			}()
+
+			out, err := next(msg)
+			handlerErr = err
 			return out, err
 		}
 	}
@@ -248,55 +268,62 @@ type otelPublisher struct {
 }
 
 func (p *otelPublisher) Publish(topic string, messages ...*message.Message) error {
-	baseCtx := context.Background()
-	if len(messages) > 0 && messages[0] != nil {
-		baseCtx = messages[0].Context()
-	}
-
 	attrs := []attribute.KeyValue{
 		attribute.String(attrMessagingSystem, "watermill"),
 		attribute.String(attrDestinationName, topic),
 		attribute.String(attrBroker, p.broker),
 	}
 
-	var span oteltrace.Span
-	ctx := baseCtx
-	if p.inst.tracesEnabled && p.inst.tracer != nil {
-		ctx, span = p.inst.tracer.Start(
-			baseCtx,
-			"messaging.publish "+topic,
-			oteltrace.WithSpanKind(oteltrace.SpanKindProducer),
-			oteltrace.WithAttributes(attrs...),
-		)
-		defer span.End()
-	}
-
-	if p.inst.propagator != nil {
-		for _, msg := range messages {
-			if msg == nil {
-				continue
-			}
+	metricCtx := context.Background()
+	var spans []oteltrace.Span
+	for _, msg := range messages {
+		if msg == nil {
+			continue
+		}
+		msgCtx := msg.Context()
+		if len(spans) == 0 {
+			metricCtx = msgCtx
+		}
+		if p.inst.tracesEnabled && p.inst.tracer != nil {
+			var span oteltrace.Span
+			msgCtx, span = p.inst.tracer.Start(
+				msgCtx,
+				"messaging.publish "+topic,
+				oteltrace.WithSpanKind(oteltrace.SpanKindProducer),
+				oteltrace.WithAttributes(attrs...),
+			)
+			spans = append(spans, span)
+			msg.SetContext(msgCtx)
+		}
+		if p.inst.propagator != nil {
 			if msg.Metadata == nil {
 				msg.Metadata = message.Metadata{}
 			}
-			p.inst.propagator.Inject(ctx, metadataCarrier(msg.Metadata))
+			p.inst.propagator.Inject(msgCtx, metadataCarrier(msg.Metadata))
 		}
 	}
+	defer func() {
+		for _, span := range spans {
+			span.End()
+		}
+	}()
 
 	start := time.Now()
 	err := p.next.Publish(topic, messages...)
 	elapsed := time.Since(start).Seconds()
 
 	if p.inst.metricsEnabled {
-		p.inst.published.Add(ctx, int64(len(messages)), otelmetric.WithAttributes(attrs...))
-		p.inst.pubDuration.Record(ctx, elapsed, otelmetric.WithAttributes(attrs...))
+		p.inst.published.Add(metricCtx, int64(len(messages)), otelmetric.WithAttributes(attrs...))
+		p.inst.pubDuration.Record(metricCtx, elapsed, otelmetric.WithAttributes(attrs...))
 		if err != nil {
-			p.inst.publishErrors.Add(ctx, 1, otelmetric.WithAttributes(attrs...))
+			p.inst.publishErrors.Add(metricCtx, 1, otelmetric.WithAttributes(attrs...))
 		}
 	}
-	if span != nil && err != nil {
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
+	if err != nil {
+		for _, span := range spans {
+			span.RecordError(err)
+			span.SetStatus(codes.Error, err.Error())
+		}
 	}
 	//nolint:wrapcheck // Transparently forwards underlying Watermill publisher error
 	return err

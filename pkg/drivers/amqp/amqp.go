@@ -137,7 +137,7 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 	case opts.ConsumerGroup != "":
 		amqpCfg = wmamqp.NewDurablePubSubConfig(cfg.resolvedURL(), wmamqp.GenerateQueueNameTopicNameWithSuffix(opts.ConsumerGroup))
 	default:
-		amqpCfg = wmamqp.NewDurableQueueConfig(cfg.resolvedURL())
+		amqpCfg = wmamqp.NewDurablePubSubConfig(cfg.resolvedURL(), wmamqp.GenerateQueueNameTopicName)
 	}
 	e.applyCommonConfig(instance, &cfg, &amqpCfg)
 	sub, err := newAMQPSubscriber(amqpCfg, logger)

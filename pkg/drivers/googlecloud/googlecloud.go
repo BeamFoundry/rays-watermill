@@ -1,6 +1,10 @@
 package googlecloud
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+
 	"github.com/ThreeDotsLabs/watermill"
 	wmgcp "github.com/ThreeDotsLabs/watermill-googlecloud/v2/pkg/googlecloud"
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -11,7 +15,11 @@ import (
 	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
-const defaultInstance = "primary"
+const (
+	defaultInstance           = "primary"
+	maxGCPSubscriptionNameLen = 255
+	gcpHashLen                = 16
+)
 
 // GoogleCloudConfigOverride can be implemented by a Rays Beam to customize Watermill Google Cloud Pub/Sub configs.
 type GoogleCloudConfigOverride interface {
@@ -112,9 +120,14 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 		if id == "" {
 			id = watermill.NewUUID()
 		}
-		subCfg.GenerateSubscriptionName = wmgcp.TopicSubscriptionNameWithSuffix("-" + id)
+		subCfg.GenerateSubscriptionName = func(topic string) string {
+			return formatGCPSubscriptionName(topic, "broadcast", id)
+		}
 	case opts.ConsumerGroup != "":
-		subCfg.GenerateSubscriptionName = wmgcp.TopicSubscriptionNameWithSuffix("-" + opts.ConsumerGroup)
+		group := opts.ConsumerGroup
+		subCfg.GenerateSubscriptionName = func(topic string) string {
+			return formatGCPSubscriptionName(topic, "group", group)
+		}
 	}
 	if ov, ok := e.override.Get(); ok {
 		ov.GoogleCloudSubscriberOverride(instance, &subCfg)
@@ -124,6 +137,30 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 		return nil, NewWatermillWrappedError(WatermillDriverErrorName, err, "driver", "googlecloud", "instance", instance)
 	}
 	return sub, nil
+}
+
+func sanitizeGCPName(s string) string {
+	out := make([]byte, len(s))
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			out[i] = c
+		} else {
+			out[i] = '-'
+		}
+	}
+	return string(out)
+}
+
+func formatGCPSubscriptionName(topic, kind, id string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s|%d:%s|%d:%s", len(topic), topic, len(kind), kind, len(id), id)))
+	hash := hex.EncodeToString(sum[:])[:gcpHashLen]
+	prefix := sanitizeGCPName(topic) + "-" + sanitizeGCPName(id)
+	maxPrefix := maxGCPSubscriptionNameLen - 1 - gcpHashLen
+	if len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	return prefix + "-" + hash
 }
 
 // GoogleCloudAutoConfig registers the qualified `googlecloud` [WatermillDriverEngine] Beam.

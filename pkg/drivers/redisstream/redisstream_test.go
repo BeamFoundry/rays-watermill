@@ -153,12 +153,16 @@ var _ = Describe("RedisStream Driver", func() {
 		Expect(capturedSubCfg.Consumer).To(Equal("pod-1"))
 		Expect(ov.subCalled).To(BeTrue())
 
-		// COMPETING uses explicit group override
+		// COMPETING uses explicit group override and falls back to stable non-empty group when unconfigured
 		cgOpts, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("orders-group"))
 		Expect(err).NotTo(HaveOccurred())
 		_, err = engine.Subscriber("primary", cgOpts, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(capturedSubCfg.ConsumerGroup).To(Equal("orders-group"))
+
+		_, err = engine.Subscriber("cluster", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(capturedSubCfg.ConsumerGroup).To(Equal("rays-cluster"))
 
 		// Error propagation
 		pubErr = errors.New("pub failed")

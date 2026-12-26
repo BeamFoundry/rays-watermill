@@ -2,6 +2,9 @@ package aws
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"strings"
 
 	"github.com/ThreeDotsLabs/watermill"
@@ -18,10 +21,12 @@ import (
 )
 
 const (
-	defaultInstance = "primary"
-	defaultRegion   = "us-east-1"
-	modeSQS         = "sqs"
-	modeSNS         = "sns"
+	defaultInstance    = "primary"
+	defaultRegion      = "us-east-1"
+	modeSQS            = "sqs"
+	modeSNS            = "sns"
+	maxSQSQueueNameLen = 80
+	sqsHashLen         = 16
 )
 
 // AWSConfigOverride can be implemented by a Rays Beam to customize AWS SDK, SQS, or SNS configs per instance.
@@ -224,16 +229,16 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 				id = watermill.NewUUID()
 			}
 			snsCfg.GenerateSqsQueueName = func(_ context.Context, topic sns.TopicArn) (string, error) {
-				return formatSNSQueueName(topic, id), nil
+				return formatSNSQueueName(topic, "broadcast", id), nil
 			}
 		case opts.ConsumerGroup != "":
 			group := opts.ConsumerGroup
 			snsCfg.GenerateSqsQueueName = func(_ context.Context, topic sns.TopicArn) (string, error) {
-				return formatSNSQueueName(topic, group), nil
+				return formatSNSQueueName(topic, "group", group), nil
 			}
 		default:
 			snsCfg.GenerateSqsQueueName = func(_ context.Context, topic sns.TopicArn) (string, error) {
-				return formatSNSQueueName(topic, instance), nil
+				return formatSNSQueueName(topic, "default", instance), nil
 			}
 		}
 		if ov, ok := e.override.Get(); ok {
@@ -246,6 +251,16 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 		return sub, nil
 	}
 
+	if opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST || opts.ConsumerGroup != "" {
+		return nil, NewWatermillError(
+			WatermillConfigErrorName,
+			"aws sqs mode does not support BROADCAST delivery or multiple consumer groups; configure mode: sns for fan-out",
+			"instance", instance,
+			"deliveryMode", opts.DeliveryMode,
+			"consumerGroup", opts.ConsumerGroup,
+		)
+	}
+
 	sub, subErr := newSQSSubscriber(sqsCfg, logger)
 	if subErr != nil {
 		return nil, NewWatermillWrappedError(WatermillDriverErrorName, subErr, "driver", "aws", "mode", modeSQS, "instance", instance)
@@ -253,12 +268,32 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 	return sub, nil
 }
 
-func formatSNSQueueName(topic sns.TopicArn, suffix string) string {
-	name, extractErr := sns.ExtractTopicNameFromTopicArn(topic)
-	if extractErr != nil {
-		return string(topic) + "-" + suffix
+func sanitizeSQSName(s string) string {
+	out := make([]byte, len(s))
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			out[i] = c
+		} else {
+			out[i] = '-'
+		}
 	}
-	return string(name) + "-" + suffix
+	return string(out)
+}
+
+func formatSNSQueueName(topic sns.TopicArn, kind, id string) string {
+	base := string(topic)
+	if name, extractErr := sns.ExtractTopicNameFromTopicArn(topic); extractErr == nil {
+		base = string(name)
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d:%s|%d:%s|%d:%s", len(topic), string(topic), len(kind), kind, len(id), id)))
+	hash := hex.EncodeToString(sum[:])[:sqsHashLen]
+	prefix := sanitizeSQSName(base) + "-" + sanitizeSQSName(id)
+	maxPrefix := maxSQSQueueNameLen - 1 - sqsHashLen
+	if len(prefix) > maxPrefix {
+		prefix = prefix[:maxPrefix]
+	}
+	return prefix + "-" + hash
 }
 
 // AWSAutoConfig registers the qualified `aws` [WatermillDriverEngine] Beam.

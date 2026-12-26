@@ -188,8 +188,23 @@ jobs:
           while IFS= read -r mod; do
             [ -z "$mod" ] && continue
             tag="${mod}/${TAG_NAME}"
-            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
-              echo "Tag ${tag} already exists, skipping"
+            if existing_ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>/dev/null); then
+              ex_type=$(jq -r '.object.type' <<< "${existing_ref}")
+              ex_sha=$(jq -r '.object.sha' <<< "${existing_ref}")
+              while [ "${ex_type}" = "tag" ]; do
+                ex_tag_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ex_sha}")
+                ex_type=$(jq -r '.object.type' <<< "${ex_tag_json}")
+                ex_sha=$(jq -r '.object.sha' <<< "${ex_tag_json}")
+              done
+              if [ "${ex_type}" != "commit" ]; then
+                echo "Existing tag ${tag} does not resolve to a commit (type: ${ex_type})" >&2
+                exit 1
+              fi
+              if [ "${ex_sha}" != "${RELEASE_SHA}" ]; then
+                echo "Existing tag ${tag} points to ${ex_sha}, expected ${RELEASE_SHA}" >&2
+                exit 1
+              fi
+              echo "Tag ${tag} already exists at ${RELEASE_SHA}, skipping"
               continue
             fi
             echo "Creating tag ${tag} at ${RELEASE_SHA}"

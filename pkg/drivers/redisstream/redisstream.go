@@ -166,8 +166,13 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 	if opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST {
 		// Empty ConsumerGroup enables Watermill Redis Streams fan-out mode.
 		group = ""
-	} else if opts.ConsumerGroup != "" {
-		group = opts.ConsumerGroup
+	} else {
+		if opts.ConsumerGroup != "" {
+			group = opts.ConsumerGroup
+		}
+		if group == "" {
+			group = "rays-" + instance
+		}
 	}
 	subCfg := redisstream.SubscriberConfig{
 		Client:         e.buildClient(instance, &cfg),

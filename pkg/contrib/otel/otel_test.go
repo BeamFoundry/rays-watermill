@@ -9,6 +9,7 @@ import (
 	"github.com/ThreeDotsLabs/watermill/message"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"go.opentelemetry.io/otel"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
@@ -163,15 +164,7 @@ var _ = Describe("OpenTelemetry Watermill Instrumentation", func() {
 		Expect(GetContainer().Shutdown()).To(Succeed())
 	})
 
-	It("handles standalone defaults, error paths, carrier keys, nil messages, and invalid config", func() {
-		// Global defaults (nil mp, tp, prop)
-		inst, err := wmcontrib.NewOtelWatermillInstrument(nil, nil, nil, true, true)
-		Expect(err).NotTo(HaveOccurred())
-
-		_, err = inst.DecoratePublisher("gochannel:primary", nil)
-		Expect(err).To(HaveOccurred())
-
-		// Publisher error + nil message + nil Metadata map + Close
+	It("handles standalone defaults, batch propagation, panic accounting, error paths, and invalid config", func() {
 		spanExporter := tracetest.NewInMemoryExporter()
 		tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spanExporter))
 		defer func() { Expect(tp.Shutdown(context.Background())).To(Succeed()) }()
@@ -179,6 +172,53 @@ var _ = Describe("OpenTelemetry Watermill Instrumentation", func() {
 		mp := sdkmetric.NewMeterProvider(sdkmetric.WithReader(metricReader))
 		defer func() { Expect(mp.Shutdown(context.Background())).To(Succeed()) }()
 
+		// Default configuration with unconfigured global propagator falls back to W3C TraceContext
+		prevGlobalProp := otel.GetTextMapPropagator()
+		otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator())
+		defer otel.SetTextMapPropagator(prevGlobalProp)
+
+		instDefault, err := wmcontrib.NewOtelWatermillInstrument(nil, tp, nil, true, true)
+		Expect(err).NotTo(HaveOccurred())
+		defaultPub, err := instDefault.DecoratePublisher("gochannel:primary", &failingPublisher{})
+		Expect(err).NotTo(HaveOccurred())
+		rootCtx, rootSpan := tp.Tracer("test").Start(context.Background(), "default.prop")
+		defaultMsg := message.NewMessage("d1", nil)
+		defaultMsg.SetContext(rootCtx)
+		Expect(defaultPub.Publish("t.default", defaultMsg)).To(Succeed())
+		rootSpan.End()
+		Expect(defaultMsg.Metadata.Get("traceparent")).To(ContainSubstring(rootSpan.SpanContext().TraceID().String()))
+
+		// Explicitly configured global propagator and default global TracerProvider are preserved when nil
+		otel.SetTextMapPropagator(propagation.TraceContext{})
+		instGlobal, err := wmcontrib.NewOtelWatermillInstrument(nil, nil, nil, false, true)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(instGlobal.Middleware()).NotTo(BeNil())
+
+		_, err = instDefault.DecoratePublisher("gochannel:primary", nil)
+		Expect(err).To(HaveOccurred())
+
+		// Batch propagation derives trace context per message (traces disabled)
+		instNoTraces, err := wmcontrib.NewOtelWatermillInstrument(mp, tp, propagation.TraceContext{}, true, false)
+		Expect(err).NotTo(HaveOccurred())
+		batchPub, err := instNoTraces.DecoratePublisher("gochannel:primary", &failingPublisher{})
+		Expect(err).NotTo(HaveOccurred())
+		ctxA, spanA := tp.Tracer("test").Start(context.Background(), "traceA")
+		ctxB, spanB := tp.Tracer("test").Start(context.Background(), "traceB")
+		msgA := message.NewMessage("a", nil)
+		msgA.SetContext(ctxA)
+		msgB := message.NewMessage("b", nil)
+		msgB.SetContext(ctxB)
+		msgNoTrace := message.NewMessage("c", nil)
+		msgNoTrace.SetContext(context.Background())
+		Expect(batchPub.Publish("t.batch", msgA, msgB, msgNoTrace)).To(Succeed())
+		spanA.End()
+		spanB.End()
+		Expect(msgA.Metadata.Get("traceparent")).To(ContainSubstring(spanA.SpanContext().TraceID().String()))
+		Expect(msgB.Metadata.Get("traceparent")).To(ContainSubstring(spanB.SpanContext().TraceID().String()))
+		Expect(msgA.Metadata.Get("traceparent")).NotTo(Equal(msgB.Metadata.Get("traceparent")))
+		Expect(msgNoTrace.Metadata.Get("traceparent")).To(BeEmpty())
+
+		// Publisher error + nil message + nil Metadata map + Close
 		inst2, err := wmcontrib.NewOtelWatermillInstrument(mp, tp, propagation.NewCompositeTextMapPropagator(propagation.TraceContext{}, propagation.Baggage{}), true, true)
 		Expect(err).NotTo(HaveOccurred())
 
@@ -190,6 +230,18 @@ var _ = Describe("OpenTelemetry Watermill Instrumentation", func() {
 		rawMsg := &message.Message{UUID: "u1"}
 		Expect(decPub.Publish("t1", nil, rawMsg)).To(HaveOccurred())
 		Expect(decPub.Close()).To(Succeed())
+
+		// Middleware panic accounting: records metrics + span error and re-panics for Recoverer
+		panicMw := inst2.Middleware()
+		panicHandler := panicMw(func(_ *message.Message) ([]*message.Message, error) {
+			panic("handler exploded")
+		})
+		panicMsg := message.NewMessage("p1", nil)
+		panicMsg.SetContext(context.Background())
+		Expect(func() {
+			_, pErr := panicHandler(panicMsg)
+			Expect(pErr).NotTo(HaveOccurred())
+		}).To(PanicWith("handler exploded"))
 
 		// Exercise carrier.Keys via middleware extraction with populated metadata
 		keyProp := &keysReadingPropagator{}
@@ -205,11 +257,6 @@ var _ = Describe("OpenTelemetry Watermill Instrumentation", func() {
 		_, hErr := h(msgWithMeta)
 		Expect(hErr).To(HaveOccurred())
 		Expect(keyProp.keys).To(ContainElement("baggage"))
-
-		// Disabled metrics & traces
-		instOff, err := wmcontrib.NewOtelWatermillInstrument(nil, nil, nil, false, false)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(instOff.Middleware()).NotTo(BeNil())
 
 		// Meter instrument creation errors (counter & histogram)
 		_, err = wmcontrib.NewOtelWatermillInstrument(&failingMeterProvider{failCounterAt: 1}, tp, nil, true, false)

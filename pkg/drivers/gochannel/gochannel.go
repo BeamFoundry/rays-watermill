@@ -1,7 +1,10 @@
 package gochannel
 
 import (
+	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill/message"
@@ -14,8 +17,9 @@ import (
 )
 
 const (
-	defaultInstance     = "primary"
-	defaultOutputBuffer = int64(64)
+	defaultInstance       = "primary"
+	defaultCompetingGroup = "default"
+	defaultOutputBuffer   = int64(64)
 )
 
 // GoChannelConfigOverride can be implemented by a Rays Beam to customize [gochannel.Config] per instance.
@@ -62,10 +66,171 @@ func (p *GoChannelConfigurationProperties) configFor(instance string) gochannel.
 	return def.toConfig()
 }
 
-// Engine implements [WatermillDriverEngine] backed by Watermill's in-process [gochannel.GoChannel].
+type groupKey struct {
+	topic string
+	group string
+}
+
+type competingGroup struct {
+	upstream <-chan *message.Message
+	cancel   context.CancelFunc
+	workers  int
+}
+
+type sharedChannel struct {
+	engine   *Engine
+	ch       *gochannel.GoChannel
+	groups   map[groupKey]*competingGroup
+	instance string
+	mu       sync.Mutex
+	refs     int
+	closed   bool
+}
+
+func (sc *sharedChannel) release() error {
+	sc.engine.mu.Lock()
+	sc.refs--
+	if sc.refs > 0 || sc.closed {
+		sc.engine.mu.Unlock()
+		return nil
+	}
+	sc.closed = true
+	if sc.engine.channels[sc.instance] == sc {
+		delete(sc.engine.channels, sc.instance)
+	}
+	sc.engine.mu.Unlock()
+
+	sc.mu.Lock()
+	groups := sc.groups
+	sc.groups = nil
+	sc.mu.Unlock()
+	for _, cg := range groups {
+		cg.cancel()
+	}
+	//nolint:wrapcheck // Transparently forwards underlying Watermill GoChannel Close error
+	return sc.ch.Close()
+}
+
+var subscribeGoChannel = func(ch *gochannel.GoChannel, ctx context.Context, topic string) (<-chan *message.Message, error) {
+	return ch.Subscribe(ctx, topic)
+}
+
+func (sc *sharedChannel) subscribeCompeting(ctx context.Context, topic, group string) (<-chan *message.Message, error) {
+	key := groupKey{topic: topic, group: group}
+
+	sc.mu.Lock()
+	cg, ok := sc.groups[key]
+	if !ok {
+		groupCtx, groupCancel := context.WithCancel(context.Background())
+		//nolint:contextcheck // Upstream group subscription intentionally outlives individual worker contexts
+		upstream, err := subscribeGoChannel(sc.ch, groupCtx, topic)
+		if err != nil {
+			sc.mu.Unlock()
+			groupCancel()
+			return nil, err
+		}
+		cg = &competingGroup{
+			upstream: upstream,
+			cancel:   groupCancel,
+		}
+		sc.groups[key] = cg
+	}
+	cg.workers++
+	sc.mu.Unlock()
+
+	out := make(chan *message.Message)
+	go func() {
+		defer func() {
+			close(out)
+			sc.leaveGroup(key, cg)
+		}()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case msg, open := <-cg.upstream:
+				if !open {
+					return
+				}
+				select {
+				case out <- msg:
+				case <-ctx.Done():
+					msg.Nack()
+					return
+				}
+			}
+		}
+	}()
+	return out, nil
+}
+
+func (sc *sharedChannel) leaveGroup(key groupKey, cg *competingGroup) {
+	sc.mu.Lock()
+	cg.workers--
+	var cancel context.CancelFunc
+	if cg.workers == 0 && sc.groups != nil && sc.groups[key] == cg {
+		delete(sc.groups, key)
+		cancel = cg.cancel
+	}
+	sc.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+type publisherHandle struct {
+	sc     *sharedChannel
+	closed atomic.Bool
+}
+
+func (h *publisherHandle) Publish(topic string, messages ...*message.Message) error {
+	if h.closed.Load() {
+		return errors.New("gochannel publisher handle is closed")
+	}
+	//nolint:wrapcheck // Transparently forwards underlying Watermill GoChannel Publish error
+	return h.sc.ch.Publish(topic, messages...)
+}
+
+func (h *publisherHandle) Close() error {
+	if h.closed.Swap(true) {
+		return nil
+	}
+	return h.sc.release()
+}
+
+type subscriberHandle struct {
+	sc     *sharedChannel
+	opts   messaging.SubscribeOptions
+	closed atomic.Bool
+}
+
+func (h *subscriberHandle) Subscribe(ctx context.Context, topic string) (<-chan *message.Message, error) {
+	if h.closed.Load() {
+		return nil, errors.New("gochannel subscriber handle is closed")
+	}
+	if h.opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST {
+		//nolint:wrapcheck // Transparently forwards underlying Watermill GoChannel Subscribe error
+		return h.sc.ch.Subscribe(ctx, topic)
+	}
+	group := h.opts.ConsumerGroup
+	if group == "" {
+		group = defaultCompetingGroup
+	}
+	return h.sc.subscribeCompeting(ctx, topic, group)
+}
+
+func (h *subscriberHandle) Close() error {
+	if h.closed.Swap(true) {
+		return nil
+	}
+	return h.sc.release()
+}
+
+// Engine implements [WatermillDriverEngine] backed by Watermill's in-process [gochannel.GoChannel]
+// with reference-counted shared instances and group-aware competing-consumer delivery.
 type Engine struct {
 	props    *GoChannelConfigurationProperties
-	channels map[string]*gochannel.GoChannel
+	channels map[string]*sharedChannel
 	override Optional[GoChannelConfigOverride]
 	mu       sync.Mutex
 }
@@ -77,18 +242,19 @@ func NewEngine(props *GoChannelConfigurationProperties, override Optional[GoChan
 	return &Engine{
 		props:    props,
 		override: override,
-		channels: make(map[string]*gochannel.GoChannel),
+		channels: make(map[string]*sharedChannel),
 	}
 }
 
-func (e *Engine) getOrCreate(instance string, logger watermill.LoggerAdapter) *gochannel.GoChannel {
+func (e *Engine) acquire(instance string, logger watermill.LoggerAdapter) *sharedChannel {
 	if instance == "" {
 		instance = defaultInstance
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if ch, ok := e.channels[instance]; ok {
-		return ch
+	if sc, ok := e.channels[instance]; ok {
+		sc.refs++
+		return sc
 	}
 	cfg := e.props.configFor(instance)
 	if ov, ok := e.override.Get(); ok {
@@ -98,18 +264,28 @@ func (e *Engine) getOrCreate(instance string, logger watermill.LoggerAdapter) *g
 		logger = watermill.NopLogger{}
 	}
 	ch := gochannel.NewGoChannel(cfg, logger)
-	e.channels[instance] = ch
-	return ch
+	sc := &sharedChannel{
+		engine:   e,
+		instance: instance,
+		ch:       ch,
+		groups:   make(map[groupKey]*competingGroup),
+		refs:     1,
+	}
+	e.channels[instance] = sc
+	return sc
 }
 
 // Publisher implements [WatermillDriverEngine].
 func (e *Engine) Publisher(instance string, logger watermill.LoggerAdapter) (message.Publisher, Error) {
-	return e.getOrCreate(instance, logger), nil
+	return &publisherHandle{sc: e.acquire(instance, logger)}, nil
 }
 
 // Subscriber implements [WatermillDriverEngine].
-func (e *Engine) Subscriber(instance string, _ messaging.SubscribeOptions, logger watermill.LoggerAdapter) (message.Subscriber, Error) {
-	return e.getOrCreate(instance, logger), nil
+func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, logger watermill.LoggerAdapter) (message.Subscriber, Error) {
+	return &subscriberHandle{
+		sc:   e.acquire(instance, logger),
+		opts: opts,
+	}, nil
 }
 
 // GoChannelAutoConfig registers the built-in `gochannel` [WatermillDriverEngine] Beam.

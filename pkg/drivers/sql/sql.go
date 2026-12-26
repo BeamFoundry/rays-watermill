@@ -1,7 +1,9 @@
 package sql
 
 import (
+	"context"
 	stdsql "database/sql"
+	"errors"
 	"strings"
 	"time"
 
@@ -42,18 +44,38 @@ type sqlInstanceConfig struct {
 	autoInitializeSchema bool
 }
 
-func resolveAdapters(schemaName string) (wmsql.SchemaAdapter, wmsql.OffsetsAdapter, Error) {
+type sqlAdapters struct {
+	schema         wmsql.SchemaAdapter
+	offsets        wmsql.OffsetsAdapter
+	supportsGroups bool
+}
+
+func resolveAdapters(schemaName string) (sqlAdapters, Error) {
 	switch strings.ToLower(strings.TrimSpace(schemaName)) {
 	case "", "postgres", "postgresql":
-		return wmsql.DefaultPostgreSQLSchema{}, wmsql.DefaultPostgreSQLOffsetsAdapter{}, nil
+		return sqlAdapters{
+			schema:         wmsql.DefaultPostgreSQLSchema{},
+			offsets:        wmsql.DefaultPostgreSQLOffsetsAdapter{},
+			supportsGroups: true,
+		}, nil
 	case "postgres-queue":
-		return wmsql.PostgreSQLQueueSchema{}, wmsql.PostgreSQLQueueOffsetsAdapter{}, nil
+		return sqlAdapters{
+			schema:  wmsql.PostgreSQLQueueSchema{},
+			offsets: wmsql.PostgreSQLQueueOffsetsAdapter{},
+		}, nil
 	case "mysql":
-		return wmsql.DefaultMySQLSchema{}, wmsql.DefaultMySQLOffsetsAdapter{}, nil
+		return sqlAdapters{
+			schema:         wmsql.DefaultMySQLSchema{},
+			offsets:        wmsql.DefaultMySQLOffsetsAdapter{},
+			supportsGroups: true,
+		}, nil
 	case "mysql-queue":
-		return wmsql.MySQLQueueSchema{}, wmsql.MySQLQueueOffsetsAdapter{}, nil
+		return sqlAdapters{
+			schema:  wmsql.MySQLQueueSchema{},
+			offsets: wmsql.MySQLQueueOffsetsAdapter{},
+		}, nil
 	default:
-		return nil, nil, NewWatermillError(WatermillConfigErrorName, "unknown sql schemaAdapter", "schemaAdapter", schemaName)
+		return sqlAdapters{}, NewWatermillError(WatermillConfigErrorName, "unknown sql schemaAdapter", "schemaAdapter", schemaName)
 	}
 }
 
@@ -91,6 +113,34 @@ var (
 	}
 )
 
+type ownedDBPublisher struct {
+	next message.Publisher
+	db   *stdsql.DB
+}
+
+func (p *ownedDBPublisher) Publish(topic string, messages ...*message.Message) error {
+	//nolint:wrapcheck // Transparently forwards underlying Watermill SQL publisher error
+	return p.next.Publish(topic, messages...)
+}
+
+func (p *ownedDBPublisher) Close() error {
+	return errors.Join(p.next.Close(), p.db.Close())
+}
+
+type ownedDBSubscriber struct {
+	next message.Subscriber
+	db   *stdsql.DB
+}
+
+func (s *ownedDBSubscriber) Subscribe(ctx context.Context, topic string) (<-chan *message.Message, error) {
+	//nolint:wrapcheck // Transparently forwards underlying Watermill SQL subscriber error
+	return s.next.Subscribe(ctx, topic)
+}
+
+func (s *ownedDBSubscriber) Close() error {
+	return errors.Join(s.next.Close(), s.db.Close())
+}
+
 // Engine implements [WatermillDriverEngine] backed by Watermill SQL (PostgreSQL / MySQL).
 type Engine struct {
 	props      *SQLConfigurationProperties
@@ -113,18 +163,18 @@ func NewEngine(
 	}
 }
 
-func (e *Engine) resolveDB(instance string, cfg *sqlInstanceConfig) (*stdsql.DB, Error) {
+func (e *Engine) resolveDB(instance string, cfg *sqlInstanceConfig) (*stdsql.DB, bool, Error) {
 	if provider, ok := e.dbProvider.Get(); ok {
 		db, err := provider.SQLDB(instance)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if db != nil {
-			return db, nil
+			return db, false, nil
 		}
 	}
 	if cfg.driver == "" || cfg.dsn == "" {
-		return nil, NewWatermillError(
+		return nil, false, NewWatermillError(
 			WatermillConfigErrorName,
 			"sql driver requires either a SQLDBProvider or non-empty driver and dsn",
 			"instance", instance,
@@ -132,9 +182,9 @@ func (e *Engine) resolveDB(instance string, cfg *sqlInstanceConfig) (*stdsql.DB,
 	}
 	db, err := openSQLDB(cfg.driver, cfg.dsn)
 	if err != nil {
-		return nil, NewWatermillWrappedError(WatermillDriverErrorName, err, "driver", "sql", "instance", instance)
+		return nil, false, NewWatermillWrappedError(WatermillDriverErrorName, err, "driver", "sql", "instance", instance)
 	}
-	return db, nil
+	return db, true, nil
 }
 
 // Publisher implements [WatermillDriverEngine].
@@ -143,16 +193,16 @@ func (e *Engine) Publisher(instance string, logger watermill.LoggerAdapter) (mes
 		instance = defaultInstance
 	}
 	cfg := e.props.configFor(instance)
-	schema, _, err := resolveAdapters(cfg.schemaAdapter)
+	adapters, err := resolveAdapters(cfg.schemaAdapter)
 	if err != nil {
 		return nil, err
 	}
-	db, err := e.resolveDB(instance, &cfg)
+	db, owned, err := e.resolveDB(instance, &cfg)
 	if err != nil {
 		return nil, err
 	}
 	pubCfg := wmsql.PublisherConfig{
-		SchemaAdapter:        schema,
+		SchemaAdapter:        adapters.schema,
 		AutoInitializeSchema: cfg.autoInitializeSchema,
 	}
 	if ov, ok := e.override.Get(); ok {
@@ -160,7 +210,14 @@ func (e *Engine) Publisher(instance string, logger watermill.LoggerAdapter) (mes
 	}
 	pub, pubErr := newSQLPublisher(wmsql.BeginnerFromStdSQL(db), pubCfg, logger)
 	if pubErr != nil {
+		if owned {
+			//nolint:errcheck // Best-effort cleanup of owned SQL pool on construction failure
+			_ = db.Close()
+		}
 		return nil, NewWatermillWrappedError(WatermillDriverErrorName, pubErr, "driver", "sql", "instance", instance)
+	}
+	if owned {
+		return &ownedDBPublisher{next: pub, db: db}, nil
 	}
 	return pub, nil
 }
@@ -171,23 +228,34 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 		instance = defaultInstance
 	}
 	cfg := e.props.configFor(instance)
-	schema, offsets, err := resolveAdapters(cfg.schemaAdapter)
-	if err != nil {
-		return nil, err
-	}
-	db, err := e.resolveDB(instance, &cfg)
+	adapters, err := resolveAdapters(cfg.schemaAdapter)
 	if err != nil {
 		return nil, err
 	}
 	group := cfg.consumerGroup
-	if opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST {
-		id := opts.SubscriberID
-		if id == "" {
-			id = watermill.NewUUID()
+	if !adapters.supportsGroups {
+		if opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST || opts.ConsumerGroup != "" || group != "" {
+			return nil, NewWatermillError(
+				WatermillConfigErrorName,
+				"sql queue schema does not support BROADCAST delivery or named consumer groups; use postgres or mysql schemaAdapter",
+				"instance", instance,
+				"schemaAdapter", cfg.schemaAdapter,
+			)
 		}
-		group = "rays-broadcast-" + id
-	} else if opts.ConsumerGroup != "" {
-		group = opts.ConsumerGroup
+	} else {
+		if opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST {
+			id := opts.SubscriberID
+			if id == "" {
+				id = watermill.NewUUID()
+			}
+			group = "rays-broadcast-" + id
+		} else if opts.ConsumerGroup != "" {
+			group = opts.ConsumerGroup
+		}
+	}
+	db, owned, err := e.resolveDB(instance, &cfg)
+	if err != nil {
+		return nil, err
 	}
 	poll := cfg.pollInterval
 	if poll <= 0 {
@@ -196,8 +264,8 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 	subCfg := wmsql.SubscriberConfig{
 		ConsumerGroup:    group,
 		PollInterval:     poll,
-		SchemaAdapter:    schema,
-		OffsetsAdapter:   offsets,
+		SchemaAdapter:    adapters.schema,
+		OffsetsAdapter:   adapters.offsets,
 		InitializeSchema: cfg.autoInitializeSchema,
 	}
 	if ov, ok := e.override.Get(); ok {
@@ -205,7 +273,14 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 	}
 	sub, subErr := newSQLSubscriber(wmsql.BeginnerFromStdSQL(db), subCfg, logger)
 	if subErr != nil {
+		if owned {
+			//nolint:errcheck // Best-effort cleanup of owned SQL pool on construction failure
+			_ = db.Close()
+		}
 		return nil, NewWatermillWrappedError(WatermillDriverErrorName, subErr, "driver", "sql", "instance", instance)
+	}
+	if owned {
+		return &ownedDBSubscriber{next: sub, db: db}, nil
 	}
 	return sub, nil
 }

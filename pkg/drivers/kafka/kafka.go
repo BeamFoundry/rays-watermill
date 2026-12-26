@@ -93,10 +93,10 @@ func NewEngine(
 	}
 }
 
-func (e *Engine) saramaConfig(instance string) *sarama.Config {
+func (e *Engine) saramaConfig(instance string, base func() *sarama.Config) *sarama.Config {
 	if tp, ok := e.tlsProvider.Get(); ok {
 		if tlsCfg := tp.KafkaTLSConfig(instance); tlsCfg != nil {
-			sc := wmkafka.DefaultSaramaSubscriberConfig()
+			sc := base()
 			sc.Net.TLS.Enable = true
 			sc.Net.TLS.Config = tlsCfg
 			return sc
@@ -114,7 +114,7 @@ func (e *Engine) Publisher(instance string, logger watermill.LoggerAdapter) (mes
 	pubCfg := wmkafka.PublisherConfig{
 		Brokers:               cfg.resolvedBrokers(),
 		Marshaler:             wmkafka.DefaultMarshaler{},
-		OverwriteSaramaConfig: e.saramaConfig(instance),
+		OverwriteSaramaConfig: e.saramaConfig(instance, wmkafka.DefaultSaramaSyncPublisherConfig),
 	}
 	if ov, ok := e.override.Get(); ok {
 		ov.KafkaPublisherOverride(instance, &pubCfg)
@@ -136,14 +136,19 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 	if opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST {
 		// Empty ConsumerGroup causes watermill-kafka to consume all partitions independently (fan-out).
 		group = ""
-	} else if opts.ConsumerGroup != "" {
-		group = opts.ConsumerGroup
+	} else {
+		if opts.ConsumerGroup != "" {
+			group = opts.ConsumerGroup
+		}
+		if group == "" {
+			group = "rays-" + instance
+		}
 	}
 	subCfg := wmkafka.SubscriberConfig{
 		Brokers:               cfg.resolvedBrokers(),
 		Unmarshaler:           wmkafka.DefaultMarshaler{},
 		ConsumerGroup:         group,
-		OverwriteSaramaConfig: e.saramaConfig(instance),
+		OverwriteSaramaConfig: e.saramaConfig(instance, wmkafka.DefaultSaramaSubscriberConfig),
 	}
 	if ov, ok := e.override.Get(); ok {
 		ov.KafkaSubscriberOverride(instance, &subCfg)

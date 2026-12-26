@@ -72,6 +72,7 @@ type stubPubSub struct {
 	pubErr   error
 	subErr   error
 	closeErr error
+	onSub    func()
 }
 
 func (s *stubPubSub) Publish(_ string, _ ...*message.Message) error {
@@ -79,6 +80,9 @@ func (s *stubPubSub) Publish(_ string, _ ...*message.Message) error {
 }
 
 func (s *stubPubSub) Subscribe(_ context.Context, _ string) (<-chan *message.Message, error) {
+	if s.onSub != nil {
+		s.onSub()
+	}
 	if s.subErr != nil {
 		return nil, s.subErr
 	}
@@ -179,17 +183,16 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 
 		ps, err := prov.Provide("default")
 		Expect(err).NotTo(HaveOccurred())
-		// Cached reuse
 		ps2, err := prov.Provide("gochannel:primary")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(ps2).To(BeIdenticalTo(ps))
+		Expect(ps2).NotTo(BeIdenticalTo(ps))
 
 		pub, err := prov.Publisher("gochannel")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pub).To(BeIdenticalTo(ps))
+		Expect(pub).NotTo(BeNil())
 		sub, err := prov.Subscriber("gochannel:")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(sub).To(BeIdenticalTo(ps))
+		Expect(sub).NotTo(BeNil())
 
 		// Subscribe first handler (lazy-starts router)
 		var mu sync.Mutex
@@ -209,14 +212,32 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		// Second subscription added AFTER router is already running (also tests nil ctx fallback)
 		var dlqReceived atomic.Int32
 		//nolint:staticcheck // Intentionally testing nil context fallback in dynamic AddSubscription
-		s2, err := ps.Subscribe(nil, "dlq.topic", func(_ context.Context, _ *messaging.Message) Error {
+		s2, err := ps2.Subscribe(nil, "dlq.topic", func(_ context.Context, _ *messaging.Message) Error {
 			dlqReceived.Add(1)
 			return nil
 		}, messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
 
-		// Third subscription always fails -> retried once -> routed to poison queue
-		_, err = ps.Subscribe(context.Background(), "failing", func(_ context.Context, _ *messaging.Message) Error {
+		// Flaky handler: fails once then succeeds on retry -> runs twice and does NOT publish to poison queue
+		var flakyAttempts atomic.Int32
+		_, err = ps2.Subscribe(context.Background(), "flaky", func(_ context.Context, _ *messaging.Message) Error {
+			if flakyAttempts.Add(1) == 1 {
+				return NewWatermillError(WatermillErrorName, "transient failure")
+			}
+			return nil
+		}, messaging.WithBroadcast())
+		Expect(err).NotTo(HaveOccurred())
+
+		// Panicking handler: Recoverer turns panic into error -> Retry retries -> PoisonQueue dead-letters it
+		var panicAttempts atomic.Int32
+		_, err = ps2.Subscribe(context.Background(), "panicking", func(_ context.Context, _ *messaging.Message) Error {
+			panicAttempts.Add(1)
+			panic("handler panic")
+		}, messaging.WithBroadcast())
+		Expect(err).NotTo(HaveOccurred())
+
+		// Always-failing handler -> retried once -> routed to poison queue
+		_, err = ps2.Subscribe(context.Background(), "failing", func(_ context.Context, _ *messaging.Message) Error {
 			return NewWatermillError(WatermillErrorName, "always fail")
 		}, messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
@@ -236,15 +257,47 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		mu.Unlock()
 		Expect(mwHits.Load()).To(BeNumerically(">=", 2))
 
-		// Trigger poison queue
-		Expect(ps.Publish(context.Background(), "failing", messaging.NewMessage("bad", []byte("x")))).To(Succeed())
-		Eventually(dlqReceived.Load, 2*time.Second).Should(BeNumerically(">=", 1))
+		// Verify PoisonQueue is outside Retry: flaky handler runs twice and never hits DLQ
+		Expect(ps2.Publish(context.Background(), "flaky", messaging.NewMessage("ok-on-retry", nil))).To(Succeed())
+		Eventually(flakyAttempts.Load, 2*time.Second).Should(Equal(int32(2)))
+		Consistently(dlqReceived.Load, 50*time.Millisecond).Should(Equal(int32(0)))
 
-		// Close individual subscriptions (idempotent) and broker handle Close (no-op)
-		Expect(s1.Close()).To(Succeed())
-		Expect(s1.Close()).To(Succeed())
-		Expect(s2.Close()).To(Succeed())
+		// Verify Recoverer is inside Retry and PoisonQueue: panicking handler runs twice and hits DLQ
+		Expect(ps2.Publish(context.Background(), "panicking", messaging.NewMessage("boom", nil))).To(Succeed())
+		Eventually(panicAttempts.Load, 2*time.Second).Should(Equal(int32(2)))
+		Eventually(dlqReceived.Load, 2*time.Second).Should(Equal(int32(1)))
+
+		// Trigger regular terminal failure -> poison queue
+		Expect(ps2.Publish(context.Background(), "failing", messaging.NewMessage("bad", []byte("x")))).To(Succeed())
+		Eventually(dlqReceived.Load, 2*time.Second).Should(Equal(int32(2)))
+
+		// Closing ps stops ps's subscriptions (and rejects further ps calls) without stopping ps2's subscriptions
 		Expect(ps.Close()).To(Succeed())
+		Expect(ps.Close()).To(Succeed()) // idempotent
+		Expect(s1.Close()).To(Succeed()) // already closed by ps.Close() -> idempotent
+		Expect(ps.Publish(context.Background(), "orders", messaging.NewMessage("closed", nil))).To(HaveOccurred())
+		_, err = ps.Subscribe(context.Background(), "orders", func(context.Context, *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+
+		// ps2 is still alive and receiving on its active subscriptions
+		Expect(ps2.Publish(context.Background(), "failing", messaging.NewMessage("still-live", nil))).To(Succeed())
+		Eventually(dlqReceived.Load, 2*time.Second).Should(Equal(int32(3)))
+
+		Expect(s2.Close()).To(Succeed())
+		Expect(ps2.Close()).To(Succeed())
+
+		// Resubscribing after ALL previous handlers stopped still works via fresh router recreation
+		resubDone := make(chan string, 1)
+		ps3, err := prov.Provide("default")
+		Expect(err).NotTo(HaveOccurred())
+		sResub, err := ps3.Subscribe(context.Background(), "after.empty", func(_ context.Context, m *messaging.Message) Error {
+			resubDone <- m.ID
+			return nil
+		}, messaging.WithBroadcast())
+		Expect(err).NotTo(HaveOccurred())
+		Expect(ps3.Publish(context.Background(), "after.empty", messaging.NewMessage("r1", nil))).To(Succeed())
+		Eventually(resubDone, 2*time.Second).Should(Receive(Equal("r1")))
+		Expect(sResub.Close()).To(Succeed())
 
 		// Start when already started is a no-op
 		Expect(prov.RouterManager().Start(context.Background())).To(Succeed())
@@ -320,42 +373,117 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		_, err = rm.AddSubscription(context.Background(), "t", rawSub, func(context.Context, *messaging.Message) Error { return nil })
 		Expect(err).To(HaveOccurred())
 
-		// Router Start when underlying Watermill router was already closed returns nil via done branch
+		// Router Start when underlying Watermill router was already closed recreates a fresh router and succeeds
 		rmPreClosed, err := router.NewRouterManager(DefaultRouterConfig(), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rmPreClosed.Router().Close()).To(Succeed())
 		Expect(rmPreClosed.Start(context.Background())).To(Succeed())
 		Expect(rmPreClosed.Close()).To(Succeed())
 
-		// Router Start failing when subscriber Subscribe fails inside router.Run
+		// Concurrent Start calls synchronize on the same startup attempt
+		rmConc, err := router.NewRouterManager(DefaultRouterConfig(), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		var concWG sync.WaitGroup
+		for range 4 {
+			concWG.Go(func() {
+				defer GinkgoRecover()
+				Expect(rmConc.Start(context.Background())).To(Succeed())
+			})
+		}
+		concWG.Wait()
+		Expect(rmConc.Close()).To(Succeed())
+
+		// Failed AddSubscription rolls back cleanly: subsequent AddSubscription and Close succeed
 		failSub := &stubPubSub{subErr: errors.New("sub boom")}
 		rmSubFail, err := router.NewRouterManager(DefaultRouterConfig(), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
 		_, err = rmSubFail.AddSubscription(context.Background(), "t", failSub, func(context.Context, *messaging.Message) Error { return nil })
 		Expect(err).To(HaveOccurred())
+		okSub, err := rmSubFail.AddSubscription(context.Background(), "t.ok", rawSub, func(context.Context, *messaging.Message) Error { return nil })
+		Expect(err).NotTo(HaveOccurred())
+		Expect(okSub.Close()).To(Succeed())
 		Expect(rmSubFail.Close()).To(Succeed())
 
-		// Dynamic AddSubscription failing when router is already running and subscriber Subscribe fails
-		rmDynFail, err := router.NewRouterManager(RouterConfig{CloseTimeout: 20 * time.Millisecond}, nil, nil, nil)
+		// Router recreation error when buildRouter fails after previous router closed
+		rmRecreateErr, err := router.NewRouterManager(DefaultRouterConfig(), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(rmDynFail.Start(context.Background())).To(Succeed())
-		_, err = rmDynFail.AddSubscription(context.Background(), "t", failSub, func(context.Context, *messaging.Message) Error { return nil })
-		Expect(err).To(HaveOccurred())
-		Expect(rmDynFail.Close()).To(HaveOccurred())
+		Expect(rmRecreateErr.Router().Close()).To(Succeed())
+		restoreRecreate := router.SetCreateRouter(func(message.RouterConfig, watermill.LoggerAdapter) (*message.Router, error) {
+			return nil, errors.New("recreate boom")
+		})
+		Expect(rmRecreateErr.Start(context.Background())).To(HaveOccurred())
+		restoreRecreate()
+		Expect(rmRecreateErr.Close()).To(Succeed())
 
-		// Provider Close propagating router Close error
+		// Close with active subscription invokes preOpenedSubscriber.Close
+		rmActiveClose, err := router.NewRouterManager(DefaultRouterConfig(), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = rmActiveClose.AddSubscription(context.Background(), "t.active", rawSub, func(context.Context, *messaging.Message) Error { return nil })
+		Expect(err).NotTo(HaveOccurred())
+		Expect(rmActiveClose.Close()).To(Succeed())
+
+		// AddSubscription when RouterManager closes concurrently during pre-Subscribe
+		rmCloseMidSub, err := router.NewRouterManager(DefaultRouterConfig(), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		closeMidSub := &stubPubSub{
+			onSub: func() {
+				Expect(rmCloseMidSub.Close()).To(Succeed())
+			},
+		}
+		_, err = rmCloseMidSub.AddSubscription(context.Background(), "t.midclose", closeMidSub, func(context.Context, *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+
+		// AddSubscription when RunHandlers fails (e.g. subscriber decorator fails on router)
+		rmRunHandlersErr, err := router.NewRouterManager(RouterConfig{CloseTimeout: 20 * time.Millisecond}, nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		rmRunHandlersErr.Router().AddSubscriberDecorators(func(message.Subscriber) (message.Subscriber, error) {
+			return nil, errors.New("decorator boom")
+		})
+		_, err = rmRunHandlersErr.AddSubscription(context.Background(), "t.rhfail", rawSub, func(context.Context, *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(rmRunHandlersErr.Close()).To(HaveOccurred())
+
+		// Start failing during router.Run hits done branch and alreadyExited path in Close
+		rmStartErr, err := router.NewRouterManager(DefaultRouterConfig(), nil, nil, nil)
+		Expect(err).NotTo(HaveOccurred())
+		rmStartErr.Router().AddConsumerHandler("direct.fail", "t.direct", failSub, func(*message.Message) error { return nil })
+		Expect(rmStartErr.Start(context.Background())).To(HaveOccurred())
+		Expect(rmStartErr.Close()).To(Succeed())
+
+		// Provider Close propagating router.Close error
 		pRouterCloseErr, err := router.NewWatermillMessagingProvider(
 			&router.ProviderConfig{Primary: "stub", Router: RouterConfig{CloseTimeout: 20 * time.Millisecond}},
-			map[string]WatermillDriverEngine{"stub": &stubEngine{pub: &stubPubSub{}, sub: failSub}},
+			map[string]WatermillDriverEngine{"stub": &stubEngine{pub: &stubPubSub{}, sub: &stubPubSub{}}},
 			nil, nil, nil, nil, nil,
 		)
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pRouterCloseErr.RouterManager().Start(context.Background())).To(Succeed())
+		pRouterCloseErr.Router().AddSubscriberDecorators(func(message.Subscriber) (message.Subscriber, error) {
+			return nil, errors.New("router dec err")
+		})
 		bFail, err := pRouterCloseErr.Provide("stub")
 		Expect(err).NotTo(HaveOccurred())
-		_, err = bFail.Subscribe(context.Background(), "t", func(context.Context, *messaging.Message) Error { return nil })
+		_, err = bFail.Subscribe(context.Background(), "t.fail", func(context.Context, *messaging.Message) Error { return nil })
 		Expect(err).To(HaveOccurred())
 		Expect(pRouterCloseErr.Close()).To(HaveOccurred())
+
+		// Handle closed concurrently while Subscribe is running cleans up the newly opened subscription
+		var bMidClose messaging.PubSub
+		midCloseSub := &stubPubSub{
+			onSub: func() {
+				Expect(bMidClose.Close()).To(Succeed())
+			},
+		}
+		pMidClose, err := router.NewWatermillMessagingProvider(
+			&router.ProviderConfig{Primary: "stub", Router: DefaultRouterConfig()},
+			map[string]WatermillDriverEngine{"stub": &stubEngine{pub: &stubPubSub{}, sub: midCloseSub}},
+			nil, nil, nil, nil, nil,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		bMidClose, err = pMidClose.Provide("stub")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = bMidClose.Subscribe(context.Background(), "t.bmid", func(context.Context, *messaging.Message) Error { return nil })
+		Expect(err).To(HaveOccurred())
+		Expect(pMidClose.Close()).To(Succeed())
 
 		// Nil ProviderConfig defaults cleanly
 		pNilCfg, err := router.NewWatermillMessagingProvider(nil, nil, nil, nil, nil, nil, nil)
@@ -434,7 +562,7 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pPubClose.Close()).To(HaveOccurred())
 
-		// Shared pub+sub deduplicated in Close
+		// Shared pub+sub deduplicated across multiple subscriber cache keys in Close
 		shared := &stubPubSub{}
 		pShared, err := router.NewWatermillMessagingProvider(
 			&router.ProviderConfig{Primary: "stub", Router: DefaultRouterConfig()},
@@ -444,7 +572,9 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Expect(err).NotTo(HaveOccurred())
 		_, err = pShared.Access().Publisher("stub")
 		Expect(err).NotTo(HaveOccurred())
-		_, err = pShared.Access().Subscriber("stub")
+		_, err = pShared.Access().Subscriber("stub", messaging.WithConsumerGroup("g1"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = pShared.Access().Subscriber("stub", messaging.WithConsumerGroup("g2"))
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pShared.Close()).To(Succeed())
 

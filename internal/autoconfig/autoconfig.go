@@ -102,11 +102,11 @@ func (r *WatermillRouterRunner) Run(wg *sync.WaitGroup) {
 	if !ok {
 		return
 	}
+	if err := prov.RouterManager().Start(context.Background()); err != nil {
+		prov.Logger().Error("Watermill router failed to start", err, nil)
+		return
+	}
 	wg.Go(func() {
-		if err := prov.RouterManager().Start(context.Background()); err != nil {
-			prov.Logger().Error("Watermill router failed to start", err, nil)
-			return
-		}
 		prov.RouterManager().Wait()
 	})
 }

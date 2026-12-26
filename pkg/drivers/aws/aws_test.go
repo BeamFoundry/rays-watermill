@@ -3,6 +3,7 @@ package aws_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/ThreeDotsLabs/watermill"
@@ -167,7 +168,7 @@ var _ = Describe("AWS SQS/SNS Driver", func() {
 
 		engine := GetBeamDefaultInstance[WatermillDriverEngine]()
 
-		// SQS Publisher & Subscriber + fallback missing instance
+		// SQS Publisher & Subscriber + fallback missing instance + reject unsupported delivery modes
 		_, err = engine.Publisher("primary", watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		_, err = engine.Publisher("missing", watermill.NopLogger{})
@@ -175,6 +176,18 @@ var _ = Describe("AWS SQS/SNS Driver", func() {
 		_, err = engine.Subscriber("primary", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(ov.cfgCalled && ov.sqsPubCalled && ov.sqsSubCalled).To(BeTrue())
+
+		sqsBC, err := messaging.ApplySubscribeOptions(messaging.WithBroadcast())
+		Expect(err).NotTo(HaveOccurred())
+		_, err = engine.Subscriber("primary", sqsBC, watermill.NopLogger{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(WatermillConfigErrorName))
+
+		sqsCG, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("workers"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = engine.Subscriber("primary", sqsCG, watermill.NopLogger{})
+		Expect(err).To(HaveOccurred())
+		Expect(err.Name()).To(Equal(WatermillConfigErrorName))
 
 		// SNS Publisher & Subscriber with ARN resolver, BROADCAST, and COMPETING queue name generators
 		_, err = engine.Publisher("snsvalid", watermill.NopLogger{})
@@ -189,9 +202,11 @@ var _ = Describe("AWS SQS/SNS Driver", func() {
 		q1, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("arn:aws:sns:us-east-1:123456789012:orders"))
 		Expect(qErr).NotTo(HaveOccurred())
 		Expect(q1).To(HavePrefix("orders-"))
-		qFallback, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("not-an-arn"))
+		Expect(len(q1)).To(BeNumerically("<=", 80))
+		qFallback, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("not:an.arn"))
 		Expect(qErr).NotTo(HaveOccurred())
 		Expect(qFallback).To(HavePrefix("not-an-arn-"))
+		Expect(len(qFallback)).To(BeNumerically("<=", 80))
 
 		bcNamed, err := messaging.ApplySubscribeOptions(messaging.WithBroadcast(), messaging.WithSubscriberID("pod-3"))
 		Expect(err).NotTo(HaveOccurred())
@@ -199,25 +214,42 @@ var _ = Describe("AWS SQS/SNS Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		q2, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("arn:aws:sns:us-east-1:123456789012:orders"))
 		Expect(qErr).NotTo(HaveOccurred())
-		Expect(q2).To(Equal("orders-pod-3"))
+		Expect(q2).To(HavePrefix("orders-pod-3-"))
+		Expect(len(q2)).To(BeNumerically("<=", 80))
 
-		cgOpts, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("workers"))
+		// Distinct (topic, group) pairs with same naive concatenation produce distinct queue names,
+		// and long topic/group pairs stay within SQS's 80-character limit without colliding.
+		cgC, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("c"))
 		Expect(err).NotTo(HaveOccurred())
-		_, err = engine.Subscriber("snsvalid", cgOpts, watermill.NopLogger{})
+		_, err = engine.Subscriber("snsvalid", cgC, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
-		q3, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("arn:aws:sns:us-east-1:123456789012:orders"))
+		qAmb1, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("arn:aws:sns:us-east-1:123456789012:a-b"))
 		Expect(qErr).NotTo(HaveOccurred())
-		Expect(q3).To(Equal("orders-workers"))
-		q4, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("plain"))
+
+		cgBC, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("b-c"))
+		Expect(err).NotTo(HaveOccurred())
+		_, err = engine.Subscriber("snsvalid", cgBC, watermill.NopLogger{})
+		Expect(err).NotTo(HaveOccurred())
+		qAmb2, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("arn:aws:sns:us-east-1:123456789012:a"))
 		Expect(qErr).NotTo(HaveOccurred())
-		Expect(q4).To(Equal("plain-workers"))
+		Expect(qAmb1).NotTo(Equal(qAmb2))
+
+		longTopic1 := sns.TopicArn("arn:aws:sns:us-east-1:123456789012:" + strings.Repeat("x", 75) + "1")
+		longTopic2 := sns.TopicArn("arn:aws:sns:us-east-1:123456789012:" + strings.Repeat("x", 75) + "2")
+		qLong1, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), longTopic1)
+		Expect(qErr).NotTo(HaveOccurred())
+		qLong2, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), longTopic2)
+		Expect(qErr).NotTo(HaveOccurred())
+		Expect(qLong1).To(HaveLen(80))
+		Expect(qLong2).To(HaveLen(80))
+		Expect(qLong1).NotTo(Equal(qLong2))
 
 		// SNS default competing queue name generator
 		_, err = engine.Subscriber("snsvalid", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		qDef, qErr := capturedSNS.GenerateSqsQueueName(context.Background(), sns.TopicArn("arn:aws:sns:us-east-1:123456789012:orders"))
 		Expect(qErr).NotTo(HaveOccurred())
-		Expect(qDef).To(Equal("orders-snsvalid"))
+		Expect(qDef).To(HavePrefix("orders-snsvalid-"))
 
 		// Bad SNS accountId triggers ARN topic resolver config error in Publisher & Subscriber
 		_, err = engine.Publisher("snsbadacct", watermill.NopLogger{})

@@ -116,6 +116,7 @@ var _ = Describe("Kafka Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pubCfg.Brokers).To(Equal([]string{"k1:9092", "k2:9092"}))
 		Expect(pubCfg.OverwriteSaramaConfig.Net.TLS.Enable).To(BeTrue())
+		Expect(pubCfg.OverwriteSaramaConfig.Producer.Return.Successes).To(BeTrue())
 		Expect(ov.pubCalled).To(BeTrue())
 
 		_, err = engine.Publisher("local", watermill.NopLogger{})
@@ -138,6 +139,11 @@ var _ = Describe("Kafka Driver", func() {
 		_, err = engine.Subscriber("primary", cgOpts, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(subCfg.ConsumerGroup).To(Equal("orders"))
+
+		// Default COMPETING without configured consumerGroup gets a stable non-empty fallback
+		_, err = engine.Subscriber("local", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subCfg.ConsumerGroup).To(Equal("rays-local"))
 
 		pubErr = errors.New("pub err")
 		_, err = engine.Publisher("primary", watermill.NopLogger{})

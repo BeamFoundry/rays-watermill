@@ -124,17 +124,22 @@ var _ = Describe("NATS Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pubCfg.URL).To(Equal("nats://nats.local:4222"))
 
-		// BROADCAST clears QueueGroupPrefix
+		// BROADCAST clears QueueGroupPrefix and forces SubscribersCount=1 to avoid duplicate delivery
 		bcOpts, err := messaging.ApplySubscribeOptions(messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
 		_, err = engine.Subscriber("primary", bcOpts, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(subCfg.QueueGroupPrefix).To(BeEmpty())
-		Expect(subCfg.SubscribersCount).To(Equal(2))
+		Expect(subCfg.SubscribersCount).To(Equal(1))
 		Expect(subCfg.AckWaitTimeout).To(Equal(15 * time.Second))
 		Expect(ov.subCalled).To(BeTrue())
 
-		// COMPETING uses explicit group and defaults on secondary
+		// COMPETING uses configured queueGroupPrefix & SubscribersCount, explicit group, and stable default
+		_, err = engine.Subscriber("primary", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subCfg.QueueGroupPrefix).To(Equal("default-q"))
+		Expect(subCfg.SubscribersCount).To(Equal(2))
+
 		cgOpts, err := messaging.ApplySubscribeOptions(messaging.WithConsumerGroup("workers"))
 		Expect(err).NotTo(HaveOccurred())
 		_, err = engine.Subscriber("secondary", cgOpts, watermill.NopLogger{})
@@ -142,6 +147,10 @@ var _ = Describe("NATS Driver", func() {
 		Expect(subCfg.QueueGroupPrefix).To(Equal("workers"))
 		Expect(subCfg.SubscribersCount).To(Equal(1))
 		Expect(subCfg.AckWaitTimeout).To(Equal(30 * time.Second))
+
+		_, err = engine.Subscriber("secondary", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
+		Expect(err).NotTo(HaveOccurred())
+		Expect(subCfg.QueueGroupPrefix).To(Equal("rays-secondary"))
 
 		pubErr = errors.New("pub err")
 		_, err = engine.Publisher("primary", watermill.NopLogger{})
