@@ -137,6 +137,14 @@ func (s *ownedDBSubscriber) Subscribe(ctx context.Context, topic string) (<-chan
 	return s.next.Subscribe(ctx, topic)
 }
 
+func (s *ownedDBSubscriber) SubscribeInitialize(topic string) error {
+	if init, ok := s.next.(message.SubscribeInitializer); ok {
+		//nolint:wrapcheck // Transparently forwards underlying Watermill SQL SubscribeInitialize error
+		return init.SubscribeInitialize(topic)
+	}
+	return nil
+}
+
 func (s *ownedDBSubscriber) Close() error {
 	return errors.Join(s.next.Close(), s.db.Close())
 }

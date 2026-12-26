@@ -77,6 +77,23 @@ type competingGroup struct {
 	workers  int
 }
 
+// workerMsgContext ties a forwarded message's cancellation, deadline, and primary values
+// to the receiving worker's context while preserving fallback values from the message's
+// original context (for example when PreserveContext is enabled).
+//
+//nolint:containedctx // Intentional composite context.Context implementation
+type workerMsgContext struct {
+	context.Context
+	fallback context.Context
+}
+
+func (c *workerMsgContext) Value(key any) any {
+	if v := c.Context.Value(key); v != nil {
+		return v
+	}
+	return c.fallback.Value(key)
+}
+
 type sharedChannel struct {
 	engine   *Engine
 	ch       *gochannel.GoChannel
@@ -101,12 +118,8 @@ func (sc *sharedChannel) release() error {
 	sc.engine.mu.Unlock()
 
 	sc.mu.Lock()
-	groups := sc.groups
 	sc.groups = nil
 	sc.mu.Unlock()
-	for _, cg := range groups {
-		cg.cancel()
-	}
 	//nolint:wrapcheck // Transparently forwards underlying Watermill GoChannel Close error
 	return sc.ch.Close()
 }
@@ -119,6 +132,10 @@ func (sc *sharedChannel) subscribeCompeting(ctx context.Context, topic, group st
 	key := groupKey{topic: topic, group: group}
 
 	sc.mu.Lock()
+	if sc.groups == nil {
+		sc.mu.Unlock()
+		return nil, errors.New("gochannel shared channel is closed")
+	}
 	cg, ok := sc.groups[key]
 	if !ok {
 		groupCtx, groupCancel := context.WithCancel(context.Background())
@@ -152,6 +169,11 @@ func (sc *sharedChannel) subscribeCompeting(ctx context.Context, topic, group st
 				if !open {
 					return
 				}
+				//nolint:contextcheck // workerMsgContext inherits worker ctx cancellation, deadline, and values
+				msg.SetContext(&workerMsgContext{
+					Context:  ctx,
+					fallback: msg.Context(),
+				})
 				select {
 				case out <- msg:
 				case <-ctx.Done():
@@ -168,8 +190,10 @@ func (sc *sharedChannel) leaveGroup(key groupKey, cg *competingGroup) {
 	sc.mu.Lock()
 	cg.workers--
 	var cancel context.CancelFunc
-	if cg.workers == 0 && sc.groups != nil && sc.groups[key] == cg {
-		delete(sc.groups, key)
+	if cg.workers == 0 {
+		if sc.groups != nil && sc.groups[key] == cg {
+			delete(sc.groups, key)
+		}
 		cancel = cg.cancel
 	}
 	sc.mu.Unlock()
@@ -199,29 +223,69 @@ func (h *publisherHandle) Close() error {
 }
 
 type subscriberHandle struct {
-	sc     *sharedChannel
-	opts   messaging.SubscribeOptions
-	closed atomic.Bool
+	sc      *sharedChannel
+	cancels map[uint64]context.CancelFunc
+	opts    messaging.SubscribeOptions
+	nextID  uint64
+	mu      sync.Mutex
+	closed  bool
 }
 
 func (h *subscriberHandle) Subscribe(ctx context.Context, topic string) (<-chan *message.Message, error) {
-	if h.closed.Load() {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
 		return nil, errors.New("gochannel subscriber handle is closed")
 	}
+	subCtx, subCancel := context.WithCancel(ctx)
+	h.nextID++
+	id := h.nextID
+	h.cancels[id] = subCancel
+	h.mu.Unlock()
+
+	context.AfterFunc(subCtx, func() {
+		h.removeCancel(id)
+	})
+
+	var (
+		ch  <-chan *message.Message
+		err error
+	)
 	if h.opts.DeliveryMode == messaging.DeliveryModeValues.BROADCAST {
-		//nolint:wrapcheck // Transparently forwards underlying Watermill GoChannel Subscribe error
-		return h.sc.ch.Subscribe(ctx, topic)
+		ch, err = subscribeGoChannel(h.sc.ch, subCtx, topic)
+	} else {
+		group := h.opts.ConsumerGroup
+		if group == "" {
+			group = defaultCompetingGroup
+		}
+		ch, err = h.sc.subscribeCompeting(subCtx, topic, group)
 	}
-	group := h.opts.ConsumerGroup
-	if group == "" {
-		group = defaultCompetingGroup
+	if err != nil {
+		subCancel()
+		return nil, err
 	}
-	return h.sc.subscribeCompeting(ctx, topic, group)
+	return ch, nil
+}
+
+func (h *subscriberHandle) removeCancel(id uint64) {
+	h.mu.Lock()
+	delete(h.cancels, id)
+	h.mu.Unlock()
 }
 
 func (h *subscriberHandle) Close() error {
-	if h.closed.Swap(true) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
 		return nil
+	}
+	h.closed = true
+	cancels := h.cancels
+	h.cancels = nil
+	h.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
 	}
 	return h.sc.release()
 }
@@ -283,8 +347,9 @@ func (e *Engine) Publisher(instance string, logger watermill.LoggerAdapter) (mes
 // Subscriber implements [WatermillDriverEngine].
 func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, logger watermill.LoggerAdapter) (message.Subscriber, Error) {
 	return &subscriberHandle{
-		sc:   e.acquire(instance, logger),
-		opts: opts,
+		sc:      e.acquire(instance, logger),
+		cancels: make(map[uint64]context.CancelFunc),
+		opts:    opts,
 	}, nil
 }
 

@@ -22,3 +22,15 @@ func SetCreatePoisonQueue(fn func(message.Publisher, string) (message.HandlerMid
 		createPoisonQueue = prev
 	}
 }
+
+// InvokeKeepAliveHandler invokes the internal keepalive noop handler for coverage verification.
+func InvokeKeepAliveHandler() error {
+	return keepAliveHandler(nil)
+}
+
+// ActiveSubscriptionCount returns the number of currently tracked subscriptions on a broker handle.
+func ActiveSubscriptionCount(b *WatermillBrokerPubSub) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.subs)
+}

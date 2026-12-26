@@ -172,6 +172,8 @@ func (p *WatermillMessagingProvider) Provide(name string) (messaging.PubSub, Err
 	return &WatermillBrokerPubSub{
 		provider: p,
 		target:   key,
+		subs:     make(map[*RouterSubscription]struct{}),
+		cancels:  make(map[uint64]context.CancelFunc),
 	}, nil
 }
 
@@ -336,11 +338,13 @@ func (p *WatermillMessagingProvider) rawSubscriber(name string, opts messaging.S
 // Each handle tracks the subscriptions opened through it so [WatermillBrokerPubSub.Close]
 // stops those subscriptions without shutting down unrelated consumers or the provider.
 type WatermillBrokerPubSub struct {
-	provider *WatermillMessagingProvider
-	target   string
-	subs     []*RouterSubscription
-	mu       sync.Mutex
-	closed   bool
+	provider  *WatermillMessagingProvider
+	subs      map[*RouterSubscription]struct{}
+	cancels   map[uint64]context.CancelFunc
+	target    string
+	nextSubID uint64
+	mu        sync.Mutex
+	closed    bool
 }
 
 var _ messaging.PubSub = &WatermillBrokerPubSub{}
@@ -394,28 +398,61 @@ func (b *WatermillBrokerPubSub) PublishBatch(ctx context.Context, topic string, 
 }
 
 // Subscribe implements [messaging.Subscriber].
+//
+//nolint:contextcheck // Fallback to background context when caller passes nil
 func (b *WatermillBrokerPubSub) Subscribe(
 	ctx context.Context,
 	topic string,
 	handler messaging.HandlerFunc,
 	opts ...messaging.SubscribeOption,
 ) (messaging.Subscription, Error) {
+	if handler == nil {
+		return nil, NewWatermillError(WatermillConfigErrorName, "handler cannot be nil", "topic", topic)
+	}
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+
 	b.mu.Lock()
-	closed := b.closed
-	b.mu.Unlock()
-	if closed {
+	if b.closed {
+		b.mu.Unlock()
 		return nil, NewWatermillError(messaging.MessagingClosedErrorName, "watermill broker handle is closed")
 	}
+	subCtx, subCancel := context.WithCancel(baseCtx)
+	b.nextSubID++
+	cancelID := b.nextSubID
+	b.cancels[cancelID] = subCancel
+	b.mu.Unlock()
+
+	defer func() {
+		b.mu.Lock()
+		delete(b.cancels, cancelID)
+		b.mu.Unlock()
+	}()
+
 	resolved, err := messaging.ApplySubscribeOptions(opts...)
 	if err != nil {
+		subCancel()
 		return nil, err
 	}
 	sub, err := b.provider.rawSubscriber(b.target, resolved)
 	if err != nil {
+		subCancel()
 		return nil, err
 	}
-	routerSub, err := b.provider.routerMgr.AddSubscription(ctx, topic, sub, handler)
+	guardedHandler := func(hCtx context.Context, msg *messaging.Message) Error {
+		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return NewWatermillError(messaging.MessagingClosedErrorName, "watermill broker handle is closed")
+		}
+		b.mu.Unlock()
+		return handler(hCtx, msg)
+	}
+	routerSub, err := b.provider.routerMgr.AddSubscription(subCtx, topic, sub, guardedHandler)
 	if err != nil {
+		subCancel()
 		return nil, err
 	}
 	b.mu.Lock()
@@ -423,11 +460,22 @@ func (b *WatermillBrokerPubSub) Subscribe(
 		b.mu.Unlock()
 		//nolint:errcheck // Best-effort cleanup of subscription opened concurrently with handle Close
 		_ = routerSub.Close()
+		subCancel()
 		return nil, NewWatermillError(messaging.MessagingClosedErrorName, "watermill broker handle is closed")
 	}
-	b.subs = append(b.subs, routerSub)
+	b.subs[routerSub] = struct{}{}
 	b.mu.Unlock()
+	routerSub.setOnClose(func() {
+		subCancel()
+		b.removeSub(routerSub)
+	})
 	return routerSub, nil
+}
+
+func (b *WatermillBrokerPubSub) removeSub(sub *RouterSubscription) {
+	b.mu.Lock()
+	delete(b.subs, sub)
+	b.mu.Unlock()
 }
 
 // Close stops all active subscriptions opened through this broker handle without
@@ -441,9 +489,14 @@ func (b *WatermillBrokerPubSub) Close() Error {
 	b.closed = true
 	subs := b.subs
 	b.subs = nil
+	cancels := b.cancels
+	b.cancels = nil
 	b.mu.Unlock()
 
-	for _, sub := range subs {
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for sub := range subs {
 		//nolint:errcheck // RouterSubscription.Close does not return errors
 		_ = sub.Close()
 	}

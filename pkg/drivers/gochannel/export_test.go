@@ -12,3 +12,11 @@ func SetSubscribeFunc(fn func(*wmgochannel.GoChannel, context.Context, string) (
 	subscribeGoChannel = fn
 	return func() { subscribeGoChannel = prev }
 }
+
+func DetachSharedChannel(sub message.Subscriber) {
+	if h, ok := sub.(*subscriberHandle); ok {
+		h.sc.mu.Lock()
+		h.sc.groups = nil
+		h.sc.mu.Unlock()
+	}
+}

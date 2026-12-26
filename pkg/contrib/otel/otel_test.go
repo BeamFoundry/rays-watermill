@@ -10,6 +10,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
 	otelmetric "go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/metric/noop"
 	"go.opentelemetry.io/otel/propagation"
@@ -231,7 +232,12 @@ var _ = Describe("OpenTelemetry Watermill Instrumentation", func() {
 		Expect(decPub.Publish("t1", nil, rawMsg)).To(HaveOccurred())
 		Expect(decPub.Close()).To(Succeed())
 
-		// Middleware panic accounting: records metrics + span error and re-panics for Recoverer
+		// Middleware panic accounting: records consumed, consume.errors, duration, and error span status, then re-panics
+		spanExporter.Reset()
+		consumedBefore := sumCounter(metricReader, "rays.messaging.consumed")
+		consumeErrBefore := sumCounter(metricReader, "rays.messaging.consume.errors")
+		durationCountBefore := sumHistogramCount(metricReader, "rays.messaging.consume.duration")
+
 		panicMw := inst2.Middleware()
 		panicHandler := panicMw(func(_ *message.Message) ([]*message.Message, error) {
 			panic("handler exploded")
@@ -242,6 +248,14 @@ var _ = Describe("OpenTelemetry Watermill Instrumentation", func() {
 			_, pErr := panicHandler(panicMsg)
 			Expect(pErr).NotTo(HaveOccurred())
 		}).To(PanicWith("handler exploded"))
+
+		Expect(sumCounter(metricReader, "rays.messaging.consumed") - consumedBefore).To(Equal(int64(1)))
+		Expect(sumCounter(metricReader, "rays.messaging.consume.errors") - consumeErrBefore).To(Equal(int64(1)))
+		Expect(sumHistogramCount(metricReader, "rays.messaging.consume.duration") - durationCountBefore).To(Equal(uint64(1)))
+		panicSpans := spanExporter.GetSpans()
+		Expect(panicSpans).To(HaveLen(1))
+		Expect(panicSpans[0].Status.Code).To(Equal(codes.Error))
+		Expect(panicSpans[0].Status.Description).To(ContainSubstring("handler exploded"))
 
 		// Exercise carrier.Keys via middleware extraction with populated metadata
 		keyProp := &keysReadingPropagator{}
@@ -270,3 +284,41 @@ var _ = Describe("OpenTelemetry Watermill Instrumentation", func() {
 		Expect(GetContainer().Initialize()).To(HaveOccurred())
 	})
 })
+
+func sumCounter(reader *sdkmetric.ManualReader, name string) int64 {
+	var rm metricdata.ResourceMetrics
+	Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
+	var total int64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != name {
+				continue
+			}
+			if sum, ok := m.Data.(metricdata.Sum[int64]); ok {
+				for _, dp := range sum.DataPoints {
+					total += dp.Value
+				}
+			}
+		}
+	}
+	return total
+}
+
+func sumHistogramCount(reader *sdkmetric.ManualReader, name string) uint64 {
+	var rm metricdata.ResourceMetrics
+	Expect(reader.Collect(context.Background(), &rm)).To(Succeed())
+	var total uint64
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != name {
+				continue
+			}
+			if hist, ok := m.Data.(metricdata.Histogram[float64]); ok {
+				for _, dp := range hist.DataPoints {
+					total += dp.Count
+				}
+			}
+		}
+	}
+	return total
+}

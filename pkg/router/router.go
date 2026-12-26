@@ -19,12 +19,20 @@ import (
 type RouterSubscription struct {
 	handler *message.Handler
 	cancel  context.CancelFunc
+	onClose func()
 	topic   string
+	mu      sync.Mutex
 	closed  atomic.Bool
 }
 
 // Topic implements [messaging.Subscription].
 func (s *RouterSubscription) Topic() string { return s.topic }
+
+func (s *RouterSubscription) setOnClose(fn func()) {
+	s.mu.Lock()
+	s.onClose = fn
+	s.mu.Unlock()
+}
 
 // Close stops this handler on the Watermill router without closing the router itself.
 func (s *RouterSubscription) Close() Error {
@@ -36,8 +44,35 @@ func (s *RouterSubscription) Close() Error {
 		s.cancel()
 	}
 	<-s.handler.Stopped()
+	s.mu.Lock()
+	onClose := s.onClose
+	s.onClose = nil
+	s.mu.Unlock()
+	if onClose != nil {
+		onClose()
+	}
 	return nil
 }
+
+type keepAliveSubscriber struct {
+	ch   chan *message.Message
+	once sync.Once
+}
+
+func (k *keepAliveSubscriber) Subscribe(ctx context.Context, _ string) (<-chan *message.Message, error) {
+	go func() {
+		<-ctx.Done()
+		k.once.Do(func() { close(k.ch) })
+	}()
+	return k.ch, nil
+}
+
+func (k *keepAliveSubscriber) Close() error {
+	k.once.Do(func() { close(k.ch) })
+	return nil
+}
+
+func keepAliveHandler(*message.Message) error { return nil }
 
 type preOpenedSubscriber struct {
 	ch     <-chan *message.Message
@@ -202,7 +237,9 @@ func (m *RouterManager) AddSubscription(
 		runCtx = context.Background()
 	}
 
-	if err := m.Start(runCtx); err != nil {
+	// Start the managed router with an independent lifecycle context so canceling one
+	// subscription's context cannot terminate the router for other subscriptions.
+	if err := m.Start(context.Background()); err != nil {
 		return nil, err
 	}
 
@@ -221,7 +258,7 @@ func (m *RouterManager) AddSubscription(
 	}
 
 	m.mu.Lock()
-	if m.closed {
+	if m.closed || m.router.IsClosed() {
 		m.mu.Unlock()
 		subCancel()
 		return nil, NewWatermillError(WatermillRouterErrorName, "watermill router is closed")
@@ -292,6 +329,10 @@ func (m *RouterManager) Start(ctx context.Context) Error {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	r := m.router
+	// Register an internal sentinel handler right before Run so stopping the last user
+	// subscription never triggers Watermill's watchAllHandlersStopped to close the router.
+	keepAlive := &keepAliveSubscriber{ch: make(chan *message.Message)}
+	r.AddConsumerHandler("rays.router.keepalive", "__rays.keepalive__", keepAlive, keepAliveHandler)
 	done := make(chan struct{})
 	readyCh := make(chan struct{})
 	m.cancel = cancel

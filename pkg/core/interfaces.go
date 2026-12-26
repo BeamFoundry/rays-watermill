@@ -41,6 +41,11 @@ type WatermillSubscriberDecorator interface {
 // WatermillAccess provides direct access to the underlying Watermill [message.Router],
 // [message.Publisher], [message.Subscriber], and [watermill.LoggerAdapter] for callers
 // that require native Watermill APIs (e.g., CQRS, forwarder, or custom router handlers).
+//
+// Note: for managed subscriptions opened through [messaging.PubSub] / [messaging.Subscriber]
+// or declarative MessageListeners, register a [WatermillSubscriberDecorator] Beam rather than
+// calling Router().AddSubscriberDecorators so decoration wraps the driver before backend
+// subscription opens.
 type WatermillAccess interface {
 	Router() *message.Router
 	Publisher(name string) (message.Publisher, Error)

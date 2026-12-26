@@ -8,9 +8,14 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Existing root release tag to backfill submodule tags for (e.g. v0.1.0-rc.1).'
+        description: 'Root release tag to backfill submodule tags for (e.g. v0.1.0-rc.1).'
         required: true
         type: string
+      publish_draft:
+        description: 'Also publish the matching draft GitHub Release after certifying all tags.'
+        required: false
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -151,10 +156,30 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           INPUT_TAG_NAME: ${{ inputs.tag_name }}
+          PUBLISH_DRAFT: ${{ inputs.publish_draft }}
           TAG_NAME: ${{ needs.release-please.outputs.tag_name }}
           RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+          RELEASE_ID: ${{ needs.release-please.outputs.release_id }}
         run: |
           set -euo pipefail
+
+          resolve_tag_commit() {
+            local tag_ref="$1"
+            local ref_json obj_type obj_sha tag_json
+            ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag_ref}" 2>/dev/null) || return 1
+            obj_type=$(jq -r '.object.type' <<< "${ref_json}")
+            obj_sha=$(jq -r '.object.sha' <<< "${ref_json}")
+            while [ "${obj_type}" = "tag" ]; do
+              tag_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")
+              obj_type=$(jq -r '.object.type' <<< "${tag_json}")
+              obj_sha=$(jq -r '.object.sha' <<< "${tag_json}")
+            done
+            if [ "${obj_type}" != "commit" ]; then
+              echo "Tag ${tag_ref} does not resolve to a commit (type: ${obj_type})" >&2
+              exit 1
+            fi
+            printf '%s\n' "${obj_sha}"
+          }
 
           if [ -z "${TAG_NAME}" ]; then
             TAG_NAME="${INPUT_TAG_NAME}"
@@ -167,19 +192,41 @@ jobs:
           fi
 
           if [ -z "${RELEASE_SHA}" ]; then
-            ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}")
-            obj_type=$(jq -r '.object.type' <<< "${ref_json}")
-            obj_sha=$(jq -r '.object.sha' <<< "${ref_json}")
-            while [ "${obj_type}" = "tag" ]; do
-              tag_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}")
-              obj_type=$(jq -r '.object.type' <<< "${tag_json}")
-              obj_sha=$(jq -r '.object.sha' <<< "${tag_json}")
-            done
-            if [ "${obj_type}" != "commit" ]; then
-              echo "Root tag ${TAG_NAME} does not resolve to a commit (type: ${obj_type})" >&2
+            if root_sha=$(resolve_tag_commit "${TAG_NAME}"); then
+              RELEASE_SHA="${root_sha}"
+            elif [ "${PUBLISH_DRAFT}" = "true" ]; then
+              draft_json=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+                --jq "[.[] | select(.draft == true and .tag_name == \"${TAG_NAME}\")] | first // empty")
+              if [ -z "${draft_json}" ]; then
+                echo "No existing tag or draft release found for ${TAG_NAME}" >&2
+                exit 1
+              fi
+              RELEASE_ID=$(jq -r '.id' <<< "${draft_json}")
+              target_commitish=$(jq -r '.target_commitish' <<< "${draft_json}")
+              RELEASE_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${target_commitish}" --jq '.sha')
+            else
+              echo "Root tag ${TAG_NAME} does not exist (pass publish_draft=true to recover an unpublished draft release)" >&2
               exit 1
             fi
-            RELEASE_SHA="${obj_sha}"
+          fi
+
+          # Certify that if the root tag already exists, it points to RELEASE_SHA
+          # (GitHub's PATCH /releases/{id} ignores target_commitish when the tag ref already exists).
+          if existing_root_sha=$(resolve_tag_commit "${TAG_NAME}"); then
+            if [ "${existing_root_sha}" != "${RELEASE_SHA}" ]; then
+              echo "Existing root tag ${TAG_NAME} points to ${existing_root_sha}, expected ${RELEASE_SHA}" >&2
+              exit 1
+            fi
+          fi
+
+          # Resolve draft release ID for manual publish_draft when root tag already existed.
+          if [ -z "${RELEASE_ID}" ] && [ "${PUBLISH_DRAFT}" = "true" ]; then
+            RELEASE_ID=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+              --jq "[.[] | select(.tag_name == \"${TAG_NAME}\")] | first | .id // empty")
+            if [ -z "${RELEASE_ID}" ]; then
+              echo "No release found for ${TAG_NAME} to publish" >&2
+              exit 1
+            fi
           fi
 
           submodules=$(gh api "repos/${GITHUB_REPOSITORY}/git/trees/${RELEASE_SHA}?recursive=1" \
@@ -188,18 +235,7 @@ jobs:
           while IFS= read -r mod; do
             [ -z "$mod" ] && continue
             tag="${mod}/${TAG_NAME}"
-            if existing_ref=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" 2>/dev/null); then
-              ex_type=$(jq -r '.object.type' <<< "${existing_ref}")
-              ex_sha=$(jq -r '.object.sha' <<< "${existing_ref}")
-              while [ "${ex_type}" = "tag" ]; do
-                ex_tag_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${ex_sha}")
-                ex_type=$(jq -r '.object.type' <<< "${ex_tag_json}")
-                ex_sha=$(jq -r '.object.sha' <<< "${ex_tag_json}")
-              done
-              if [ "${ex_type}" != "commit" ]; then
-                echo "Existing tag ${tag} does not resolve to a commit (type: ${ex_type})" >&2
-                exit 1
-              fi
+            if ex_sha=$(resolve_tag_commit "${tag}"); then
               if [ "${ex_sha}" != "${RELEASE_SHA}" ]; then
                 echo "Existing tag ${tag} points to ${ex_sha}, expected ${RELEASE_SHA}" >&2
                 exit 1
@@ -216,14 +252,15 @@ jobs:
           {
             echo "tag_name=${TAG_NAME}"
             echo "sha=${RELEASE_SHA}"
+            echo "release_id=${RELEASE_ID}"
           } >> "${GITHUB_OUTPUT}"
       - name: Publish root release
-        if: ${{ github.event_name == 'push' }}
+        if: ${{ github.event_name == 'push' || inputs.publish_draft == true }}
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           TAG_NAME: ${{ steps.tag-modules.outputs.tag_name }}
           RELEASE_SHA: ${{ steps.tag-modules.outputs.sha }}
-          RELEASE_ID: ${{ needs.release-please.outputs.release_id }}
+          RELEASE_ID: ${{ steps.tag-modules.outputs.release_id }}
         run: |
           set -euo pipefail
           : "${TAG_NAME:?TAG_NAME is required}"

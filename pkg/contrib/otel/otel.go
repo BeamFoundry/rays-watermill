@@ -275,15 +275,13 @@ func (p *otelPublisher) Publish(topic string, messages ...*message.Message) erro
 	}
 
 	metricCtx := context.Background()
+	metricCtxSet := false
 	var spans []oteltrace.Span
 	for _, msg := range messages {
 		if msg == nil {
 			continue
 		}
 		msgCtx := msg.Context()
-		if len(spans) == 0 {
-			metricCtx = msgCtx
-		}
 		if p.inst.tracesEnabled && p.inst.tracer != nil {
 			var span oteltrace.Span
 			msgCtx, span = p.inst.tracer.Start(
@@ -294,6 +292,10 @@ func (p *otelPublisher) Publish(topic string, messages ...*message.Message) erro
 			)
 			spans = append(spans, span)
 			msg.SetContext(msgCtx)
+		}
+		if !metricCtxSet {
+			metricCtx = msgCtx
+			metricCtxSet = true
 		}
 		if p.inst.propagator != nil {
 			if msg.Metadata == nil {

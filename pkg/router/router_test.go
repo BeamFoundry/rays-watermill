@@ -95,6 +95,25 @@ func (s *stubPubSub) Close() error {
 	return s.closeErr
 }
 
+type emittingSub struct {
+	onFirstDeliver func()
+}
+
+func (s *emittingSub) Subscribe(ctx context.Context, _ string) (<-chan *message.Message, error) {
+	if s.onFirstDeliver != nil {
+		s.onFirstDeliver()
+	}
+	ch := make(chan *message.Message, 1)
+	ch <- message.NewMessage("emit-1", []byte("x"))
+	go func() {
+		<-ctx.Done()
+		close(ch)
+	}()
+	return ch, nil
+}
+
+func (s *emittingSub) Close() error { return nil }
+
 type stubEngine struct {
 	pub    message.Publisher
 	sub    message.Subscriber
@@ -286,7 +305,8 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		Expect(s2.Close()).To(Succeed())
 		Expect(ps2.Close()).To(Succeed())
 
-		// Resubscribing after ALL previous handlers stopped still works via fresh router recreation
+		// Resubscribing after ALL previous user handlers stopped stays on the same live router
+		routerBefore := prov.Router()
 		resubDone := make(chan string, 1)
 		ps3, err := prov.Provide("default")
 		Expect(err).NotTo(HaveOccurred())
@@ -295,9 +315,13 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 			return nil
 		}, messaging.WithBroadcast())
 		Expect(err).NotTo(HaveOccurred())
+		Expect(prov.Router()).To(BeIdenticalTo(routerBefore))
+		Expect(router.ActiveSubscriptionCount(ps3.(*router.WatermillBrokerPubSub))).To(Equal(1))
 		Expect(ps3.Publish(context.Background(), "after.empty", messaging.NewMessage("r1", nil))).To(Succeed())
 		Eventually(resubDone, 2*time.Second).Should(Receive(Equal("r1")))
 		Expect(sResub.Close()).To(Succeed())
+		Expect(router.ActiveSubscriptionCount(ps3.(*router.WatermillBrokerPubSub))).To(Equal(0))
+		Expect(router.InvokeKeepAliveHandler()).To(Succeed())
 
 		// Start when already started is a no-op
 		Expect(prov.RouterManager().Start(context.Background())).To(Succeed())
@@ -415,10 +439,11 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		restoreRecreate()
 		Expect(rmRecreateErr.Close()).To(Succeed())
 
-		// Close with active subscription invokes preOpenedSubscriber.Close
+		// Close with active subscription invokes preOpenedSubscriber.Close (also exercises nil ctx fallback)
 		rmActiveClose, err := router.NewRouterManager(DefaultRouterConfig(), nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
-		_, err = rmActiveClose.AddSubscription(context.Background(), "t.active", rawSub, func(context.Context, *messaging.Message) Error { return nil })
+		//nolint:staticcheck // Intentionally testing nil context fallback in AddSubscription
+		_, err = rmActiveClose.AddSubscription(nil, "t.active", rawSub, func(context.Context, *messaging.Message) Error { return nil })
 		Expect(err).NotTo(HaveOccurred())
 		Expect(rmActiveClose.Close()).To(Succeed())
 
@@ -433,9 +458,10 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		_, err = rmCloseMidSub.AddSubscription(context.Background(), "t.midclose", closeMidSub, func(context.Context, *messaging.Message) Error { return nil })
 		Expect(err).To(HaveOccurred())
 
-		// AddSubscription when RunHandlers fails (e.g. subscriber decorator fails on router)
+		// AddSubscription when RunHandlers fails (e.g. subscriber decorator fails on router after Start)
 		rmRunHandlersErr, err := router.NewRouterManager(RouterConfig{CloseTimeout: 20 * time.Millisecond}, nil, nil, nil)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(rmRunHandlersErr.Start(context.Background())).To(Succeed())
 		rmRunHandlersErr.Router().AddSubscriberDecorators(func(message.Subscriber) (message.Subscriber, error) {
 			return nil, errors.New("decorator boom")
 		})
@@ -457,16 +483,20 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 			nil, nil, nil, nil, nil,
 		)
 		Expect(err).NotTo(HaveOccurred())
+		Expect(pRouterCloseErr.RouterManager().Start(context.Background())).To(Succeed())
 		pRouterCloseErr.Router().AddSubscriberDecorators(func(message.Subscriber) (message.Subscriber, error) {
 			return nil, errors.New("router dec err")
 		})
 		bFail, err := pRouterCloseErr.Provide("stub")
 		Expect(err).NotTo(HaveOccurred())
+		_, err = bFail.Subscribe(context.Background(), "t.fail", nil)
+		Expect(err).To(HaveOccurred())
 		_, err = bFail.Subscribe(context.Background(), "t.fail", func(context.Context, *messaging.Message) Error { return nil })
 		Expect(err).To(HaveOccurred())
 		Expect(pRouterCloseErr.Close()).To(HaveOccurred())
 
-		// Handle closed concurrently while Subscribe is running cleans up the newly opened subscription
+		// Handle closed concurrently while Subscribe is running cancels subCtx, cleans up subscription,
+		// and blocks user callback delivery after handle Close.
 		var bMidClose messaging.PubSub
 		midCloseSub := &stubPubSub{
 			onSub: func() {
@@ -484,6 +514,30 @@ var _ = Describe("RouterManager and WatermillMessagingProvider", func() {
 		_, err = bMidClose.Subscribe(context.Background(), "t.bmid", func(context.Context, *messaging.Message) Error { return nil })
 		Expect(err).To(HaveOccurred())
 		Expect(pMidClose.Close()).To(Succeed())
+
+		// Guarded callback rejects delivery once broker handle is closed
+		var bGuard messaging.PubSub
+		var guardCalls atomic.Int32
+		emitSub := &emittingSub{
+			onFirstDeliver: func() {
+				Expect(bGuard.Close()).To(Succeed())
+			},
+		}
+		pGuard, err := router.NewWatermillMessagingProvider(
+			&router.ProviderConfig{Primary: "stub", Router: DefaultRouterConfig()},
+			map[string]WatermillDriverEngine{"stub": &stubEngine{pub: &stubPubSub{}, sub: emitSub}},
+			nil, nil, nil, nil, nil,
+		)
+		Expect(err).NotTo(HaveOccurred())
+		bGuard, err = pGuard.Provide("stub")
+		Expect(err).NotTo(HaveOccurred())
+		_, err = bGuard.Subscribe(context.Background(), "t.guard", func(context.Context, *messaging.Message) Error {
+			guardCalls.Add(1)
+			return nil
+		})
+		Expect(err).To(HaveOccurred())
+		Expect(guardCalls.Load()).To(Equal(int32(0)))
+		Expect(pGuard.Close()).To(Succeed())
 
 		// Nil ProviderConfig defaults cleanly
 		pNilCfg, err := router.NewWatermillMessagingProvider(nil, nil, nil, nil, nil, nil, nil)

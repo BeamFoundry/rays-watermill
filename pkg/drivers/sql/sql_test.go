@@ -36,6 +36,17 @@ func (noopPubSub) Subscribe(context.Context, string) (<-chan *message.Message, e
 }
 func (noopPubSub) Close() error { return nil }
 
+type initSubscriber struct {
+	noopPubSub
+	initErr   error
+	initTopic string
+}
+
+func (s *initSubscriber) SubscribeInitialize(topic string) error {
+	s.initTopic = topic
+	return s.initErr
+}
+
 type trackingConnector struct {
 	closed atomic.Int32
 }
@@ -110,6 +121,7 @@ var _ = Describe("SQL Driver", func() {
 		var pubCfg wmsql.PublisherConfig
 		var subCfg wmsql.SubscriberConfig
 		var openErr, pubErr, subErr error
+		var customSub message.Subscriber
 		var lastOwnedConn *trackingConnector
 
 		restore := sql.SetFactories(
@@ -131,6 +143,9 @@ var _ = Describe("SQL Driver", func() {
 				subCfg = cfg
 				if subErr != nil {
 					return nil, subErr
+				}
+				if customSub != nil {
+					return customSub, nil
 				}
 				return noopPubSub{}, nil
 			},
@@ -209,9 +224,25 @@ var _ = Describe("SQL Driver", func() {
 		Expect(subCfg.PollInterval).To(Equal(time.Second))
 		_, subCallErr := qSub.Subscribe(context.Background(), "t")
 		Expect(subCallErr).NotTo(HaveOccurred())
+		// SubscribeInitialize is a safe no-op when underlying subscriber does not implement it
+		qInit, ok := qSub.(message.SubscribeInitializer)
+		Expect(ok).To(BeTrue())
+		Expect(qInit.SubscribeInitialize("t")).To(Succeed())
 		qOwned := lastOwnedConn
 		Expect(qSub.Close()).To(Succeed())
 		Expect(qOwned.closed.Load()).To(Equal(int32(1)))
+
+		// ownedDBSubscriber forwards SubscribeInitialize when underlying subscriber implements it
+		initStub := &initSubscriber{}
+		customSub = initStub
+		initSub, err := engine.Subscriber("primary", messaging.DefaultSubscribeOptions(), watermill.NopLogger{})
+		customSub = nil
+		Expect(err).NotTo(HaveOccurred())
+		initIface, ok := initSub.(message.SubscribeInitializer)
+		Expect(ok).To(BeTrue())
+		Expect(initIface.SubscribeInitialize("orders.topic")).To(Succeed())
+		Expect(initStub.initTopic).To(Equal("orders.topic"))
+		Expect(initSub.Close()).To(Succeed())
 
 		// Queue schema rejects BROADCAST, explicit ConsumerGroup, and configured consumerGroup
 		bcAuto, err := messaging.ApplySubscribeOptions(messaging.WithBroadcast())
