@@ -169,10 +169,15 @@ func (sc *sharedChannel) subscribeCompeting(ctx context.Context, topic, group st
 				if !open {
 					return
 				}
-				//nolint:contextcheck // workerMsgContext inherits worker ctx cancellation, deadline, and values
+				origCtx := msg.Context()
+				derivedCtx, derivedCancel := context.WithCancel(ctx)
+				//nolint:contextcheck // Propagates upstream message Ack/Nack cancellation into worker-derived context
+				stop := context.AfterFunc(origCtx, derivedCancel)
+				context.AfterFunc(derivedCtx, func() { stop() })
+				//nolint:contextcheck // workerMsgContext inherits derivedCtx cancellation, deadline, and values
 				msg.SetContext(&workerMsgContext{
-					Context:  ctx,
-					fallback: msg.Context(),
+					Context:  derivedCtx,
+					fallback: origCtx,
 				})
 				select {
 				case out <- msg:

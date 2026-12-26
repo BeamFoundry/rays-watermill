@@ -441,16 +441,7 @@ func (b *WatermillBrokerPubSub) Subscribe(
 		subCancel()
 		return nil, err
 	}
-	guardedHandler := func(hCtx context.Context, msg *messaging.Message) Error {
-		b.mu.Lock()
-		if b.closed {
-			b.mu.Unlock()
-			return NewWatermillError(messaging.MessagingClosedErrorName, "watermill broker handle is closed")
-		}
-		b.mu.Unlock()
-		return handler(hCtx, msg)
-	}
-	routerSub, err := b.provider.routerMgr.AddSubscription(subCtx, topic, sub, guardedHandler)
+	routerSub, err := b.provider.routerMgr.addSubscription(subCtx, topic, sub, handler, b.isClosed)
 	if err != nil {
 		subCancel()
 		return nil, err
@@ -470,6 +461,12 @@ func (b *WatermillBrokerPubSub) Subscribe(
 		b.removeSub(routerSub)
 	})
 	return routerSub, nil
+}
+
+func (b *WatermillBrokerPubSub) isClosed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.closed
 }
 
 func (b *WatermillBrokerPubSub) removeSub(sub *RouterSubscription) {

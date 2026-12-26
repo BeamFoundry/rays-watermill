@@ -9,20 +9,24 @@ import (
 	"github.com/ThreeDotsLabs/watermill"
 	"github.com/ThreeDotsLabs/watermill/message"
 	"github.com/ThreeDotsLabs/watermill/message/router/middleware"
+	"github.com/timandy/routine"
 
 	. "github.com/BeamFoundry/rays-watermill/pkg/core"
 	. "github.com/BeamFoundry/rays/pkg/lang"
 	"github.com/BeamFoundry/rays/pkg/messaging"
 )
 
+var activeSubLocal = routine.NewThreadLocal[*RouterSubscription]()
+
 // RouterSubscription represents a single handler subscription registered on a [RouterManager].
 type RouterSubscription struct {
-	handler *message.Handler
-	cancel  context.CancelFunc
-	onClose func()
-	topic   string
-	mu      sync.Mutex
-	closed  atomic.Bool
+	handler   *message.Handler
+	cancel    context.CancelFunc
+	onClose   func()
+	topic     string
+	callbacks sync.WaitGroup
+	mu        sync.Mutex
+	closed    bool
 }
 
 // Topic implements [messaging.Subscription].
@@ -34,20 +38,27 @@ func (s *RouterSubscription) setOnClose(fn func()) {
 	s.mu.Unlock()
 }
 
-// Close stops this handler on the Watermill router without closing the router itself.
+// Close stops this handler on the Watermill router and waits for in-flight callbacks
+// to finish (unless invoked from inside this subscription's own callback).
 func (s *RouterSubscription) Close() Error {
-	if s.closed.Swap(true) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		return nil
 	}
+	s.closed = true
+	onClose := s.onClose
+	s.onClose = nil
+	s.mu.Unlock()
+
 	s.handler.Stop()
 	if s.cancel != nil {
 		s.cancel()
 	}
 	<-s.handler.Stopped()
-	s.mu.Lock()
-	onClose := s.onClose
-	s.onClose = nil
-	s.mu.Unlock()
+	if activeSubLocal.Get() != s {
+		s.callbacks.Wait()
+	}
 	if onClose != nil {
 		onClose()
 	}
@@ -59,16 +70,20 @@ type keepAliveSubscriber struct {
 	once sync.Once
 }
 
+func (k *keepAliveSubscriber) closeCh() {
+	k.once.Do(func() { close(k.ch) })
+}
+
 func (k *keepAliveSubscriber) Subscribe(ctx context.Context, _ string) (<-chan *message.Message, error) {
 	go func() {
 		<-ctx.Done()
-		k.once.Do(func() { close(k.ch) })
+		k.closeCh()
 	}()
 	return k.ch, nil
 }
 
 func (k *keepAliveSubscriber) Close() error {
-	k.once.Do(func() { close(k.ch) })
+	k.closeCh()
 	return nil
 }
 
@@ -214,13 +229,22 @@ func (m *RouterManager) Router() *message.Router {
 
 // AddSubscription registers a consumer handler for topic on sub and ensures the handler
 // is running immediately when the router is started (or lazy-starts/recreates the router).
-//
-//nolint:contextcheck // Fallback to background context when caller passes nil
 func (m *RouterManager) AddSubscription(
 	ctx context.Context,
 	topic string,
 	sub message.Subscriber,
 	handler messaging.HandlerFunc,
+) (*RouterSubscription, Error) {
+	return m.addSubscription(ctx, topic, sub, handler, nil)
+}
+
+//nolint:contextcheck // Fallback to background context when caller passes nil
+func (m *RouterManager) addSubscription(
+	ctx context.Context,
+	topic string,
+	sub message.Subscriber,
+	handler messaging.HandlerFunc,
+	isClosed func() bool,
 ) (*RouterSubscription, Error) {
 	if topic == "" {
 		return nil, NewWatermillError(WatermillConfigErrorName, "topic cannot be empty")
@@ -257,6 +281,11 @@ func (m *RouterManager) AddSubscription(
 		cancel: subCancel,
 	}
 
+	routerSub := &RouterSubscription{
+		cancel: subCancel,
+		topic:  topic,
+	}
+
 	m.mu.Lock()
 	if m.closed || m.router.IsClosed() {
 		m.mu.Unlock()
@@ -272,23 +301,37 @@ func (m *RouterManager) AddSubscription(
 		topic,
 		preOpened,
 		func(wm *message.Message) error {
+			routerSub.mu.Lock()
+			if routerSub.closed || (isClosed != nil && isClosed()) {
+				routerSub.mu.Unlock()
+				// Nack directly and return nil so closed-handle deliveries are requeued
+				// rather than retried or diverted into PoisonQueue.
+				wm.Nack()
+				return nil
+			}
+			routerSub.callbacks.Add(1)
+			routerSub.mu.Unlock()
+			defer routerSub.callbacks.Done()
+
+			activeSubLocal.Set(routerSub)
+			defer activeSubLocal.Remove()
+
 			rm := FromWatermillMessage(wm)
 			return handler(rm.Context(), rm)
 		},
 	)
+	routerSub.handler = wmHandler
 	m.mu.Unlock()
 
-	if err := r.RunHandlers(runCtx); err != nil {
+	// Start pending handlers with an independent manager context so concurrent
+	// subscriptions never inherit another caller's cancellation context.
+	if err := r.RunHandlers(context.Background()); err != nil {
 		subCancel()
 		return nil, NewWatermillWrappedError(WatermillRouterErrorName, err, "topic", topic)
 	}
 
 	<-wmHandler.Started()
-	return &RouterSubscription{
-		handler: wmHandler,
-		cancel:  subCancel,
-		topic:   topic,
-	}, nil
+	return routerSub, nil
 }
 
 // Start launches the underlying Watermill router in a background goroutine and waits

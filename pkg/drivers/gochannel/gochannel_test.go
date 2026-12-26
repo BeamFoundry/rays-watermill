@@ -129,9 +129,21 @@ var _ = Describe("GoChannel Driver", func() {
 		Eventually(earlyCh, 2*time.Second).Should(BeClosed())
 		Eventually(earlyBCCh, 2*time.Second).Should(BeClosed())
 
-		// Worker context values, deadline, and cancellation propagate to forwarded messages
-		// while keeping the shared group subscription alive for sibling workers.
+		// Worker context values, deadline, and cancellation propagate to forwarded messages,
+		// and Ack() cancels the forwarded message context even while the worker remains active.
 		type ctxKey string
+		ackCtx, ackCancel := context.WithCancel(context.Background())
+		defer ackCancel()
+		ackCh, subErr := subDefault1.Subscribe(ackCtx, "t.wctx.ack")
+		Expect(subErr).NotTo(HaveOccurred())
+		Expect(pub.Publish("t.wctx.ack", message.NewMessage("wc-ack", []byte("hi")))).To(Succeed())
+		ackMsg := <-ackCh
+		Expect(ackMsg.Context().Err()).To(Succeed())
+		ackMsg.Ack()
+		Eventually(ackMsg.Context().Done(), 2*time.Second).Should(BeClosed())
+		ackCancel()
+		Eventually(ackCh, 2*time.Second).Should(BeClosed())
+
 		soloCtx, soloCancel := context.WithTimeout(context.WithValue(context.Background(), ctxKey("worker"), "solo"), 5*time.Second)
 		soloCh, subErr := subDefault1.Subscribe(soloCtx, "t.wctx.solo")
 		Expect(subErr).NotTo(HaveOccurred())
