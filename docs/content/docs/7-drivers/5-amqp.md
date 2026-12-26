@@ -31,7 +31,7 @@ Both the publisher and **all** subscriber modes share the same **PubSub exchange
 | **Publisher** | `NewDurablePubSubConfig(url, nil)` | Publishes to the topic's exchange |
 | **`COMPETING` (default group)** | `NewDurablePubSubConfig` | Stable topic-derived queue (`GenerateQueueNameTopicName`) — replicas compete on the same durable queue |
 | **`COMPETING` (named `ConsumerGroup`)** | `NewDurablePubSubConfig` | Suffixed durable queue (`GenerateQueueNameTopicNameWithSuffix(group)`) — each group gets its own durable queue bound to the exchange |
-| **`BROADCAST`** | `NewNonDurablePubSubConfig` | Ephemeral suffixed queue (`GenerateQueueNameTopicNameWithSuffix(subscriberID)`) — auto-cleaned per instance, receiving every message |
+| **`BROADCAST`** | `NewDurablePubSubConfig` (`Queue.Durable = false`, `Queue.AutoDelete = true`) | Non-durable, auto-deleted suffixed queue (`GenerateQueueNameTopicNameWithSuffix(subscriberID)`) bound to the same durable exchange, receiving every message |
 
 > **💧 Watermill Developer Note:** Unlike raw `watermill-amqp`'s `NewDurableQueueConfig` (which uses the default exchange directly and cannot coexist cleanly with PubSub exchanges), Rays Watermill uses `NewDurablePubSubConfig` for default competing queues too so default competing, named groups, and broadcast subscribers all bind to the exact same exchange.
 

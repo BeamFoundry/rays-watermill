@@ -113,7 +113,7 @@ Understanding delivery modes is essential when running more than one instance of
 
 ### 1. Competing Consumers (`COMPETING` — Default)
 
-Think of competing consumers as a **team of cashiers working from a single line**. For each delivery, the consumer group routes the message to **one** worker replica rather than all replicas. If you deploy 5 replicas of `billing-service` in group `"billing"` on a distributed broker, each delivery goes to a single replica — not all 5. Because `Retry` or broker redelivery can still invoke a handler more than once for the same event (at-least-once delivery), design handlers to be **idempotent**.
+Think of competing consumers as a **team of cashiers working from a single line**. For each delivery, the consumer group routes the message to **one** worker replica rather than all replicas. If you deploy 5 replicas of `billing-service` in group `"billing"` on a distributed broker, each delivery goes to a single replica — not all 5. Delivery guarantees depend on the driver and its configuration: for example, Core NATS (`jetStream: false`) does not persist messages for redelivery if a subscriber process fails, whereas durable brokers and router `Retry` middleware can redeliver the same event. Whenever your driver or configuration can redeliver (including when `Retry` is enabled), design handlers to be **idempotent**.
 
 - Omitting delivery options defaults to `DeliveryModeValues.COMPETING`.
 - Use `messaging.WithConsumerGroup("billing")` to join a specific named group. Different groups (for example `"billing"` and `"analytics"`) each receive their own independent copy of every message, while replicas sharing the *same* group compete.
