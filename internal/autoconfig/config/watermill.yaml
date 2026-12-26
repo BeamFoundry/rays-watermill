@@ -1,0 +1,69 @@
+rays:
+  watermill:
+    enabled: true
+    primary: gochannel
+    router:
+      closeTimeout: 30s
+      middlewares:
+        recoverer: true
+        correlationId: true
+        timeout: 0s
+        retry:
+          maxRetries: 0
+          initialInterval: 100ms
+          maxInterval: 10s
+          multiplier: 2.0
+        poisonQueue:
+          topic: ""
+    drivers:
+      gochannel:
+        primary:
+          outputChannelBuffer: 64
+          persistent: false
+          blockPublishUntilSubscriberAck: false
+      redisstream:
+        primary:
+          host: 127.0.0.1
+          port: 6379
+          addrs: []
+          masterName: ""
+          username: ""
+          password: ""
+          db: 0
+          consumerGroup: ""
+          maxLenApprox: 0
+      nats:
+        primary:
+          url: "nats://127.0.0.1:4222"
+          clusterId: ""
+          queueGroupPrefix: ""
+          subscribersCount: 1
+          ackWaitTimeout: 30s
+          jetStream: false
+      kafka:
+        primary:
+          brokers: ["127.0.0.1:9092"]
+          consumerGroup: ""
+      amqp:
+        primary:
+          url: "amqp://127.0.0.1:5672/"
+          exchangeType: "topic"
+      sql:
+        primary:
+          driver: "postgres"
+          dsn: ""
+          schemaAdapter: "postgres"
+          autoInitializeSchema: true
+          pollInterval: 1s
+          consumerGroup: ""
+      googlecloud:
+        primary:
+          projectId: ""
+      aws:
+        primary:
+          region: "us-east-1"
+          endpoint: ""
+          mode: "sqs"
+    otel:
+      withoutMetrics: false
+      withoutTraces: false
