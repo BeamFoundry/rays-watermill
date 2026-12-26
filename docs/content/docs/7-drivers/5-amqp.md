@@ -24,7 +24,7 @@ import (
 
 ## Exchange & Queue Topology
 
-Both the publisher and **all** subscriber modes share the same **PubSub exchange topology** (using `exchangeType`, default `"topic"`), ensuring a single publisher can simultaneously feed competing workers, multiple named consumer groups, and broadcast listeners:
+Both the publisher and **all** subscriber modes share the same **PubSub exchange topology** (using `exchangeType` — `"topic"` in the embedded `primary` YAML, or Watermill's `"fanout"` default if `exchangeType` is omitted on an explicitly declared named instance), ensuring a single publisher can simultaneously feed competing workers, multiple named consumer groups, and broadcast listeners:
 
 | Mode | Watermill AMQP Topology | Queue Naming |
 | :--- | :--- | :--- |
@@ -93,5 +93,5 @@ rays:
       amqp:
         primary:
           url: "amqp://127.0.0.1:5672/"
-          exchangeType: "topic"   # AMQP exchange type (e.g. "topic", "fanout", "direct")
+          exchangeType: "topic"   # Embedded primary default is "topic"; omitting on a named instance leaves Watermill's "fanout" default (RabbitMQ rejects changing type on an existing exchange)
 ```
