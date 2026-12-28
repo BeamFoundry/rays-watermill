@@ -4,7 +4,7 @@ go 1.27.2
 
 require (
 	github.com/BeamFoundry/rays v0.6.0-rc.4
-	github.com/BeamFoundry/rays-watermill v0.0.0-00010101000000-000000000000 // x-release-please-version
+	github.com/BeamFoundry/rays-watermill v0.1.0-rc.1-000000000000 // x-release-please-version
 	github.com/IBM/sarama v1.50.1
 	github.com/ThreeDotsLabs/watermill v1.5.3
 	github.com/ThreeDotsLabs/watermill-kafka/v3 v3.1.4
