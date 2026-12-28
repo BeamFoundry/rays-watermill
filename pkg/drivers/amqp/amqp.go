@@ -133,7 +133,9 @@ func (e *Engine) Subscriber(instance string, opts messaging.SubscribeOptions, lo
 		if suffix == "" {
 			suffix = watermill.NewUUID()
 		}
-		amqpCfg = wmamqp.NewNonDurablePubSubConfig(cfg.resolvedURL(), wmamqp.GenerateQueueNameTopicNameWithSuffix(suffix))
+		amqpCfg = wmamqp.NewDurablePubSubConfig(cfg.resolvedURL(), wmamqp.GenerateQueueNameTopicNameWithSuffix(suffix))
+		amqpCfg.Queue.Durable = false
+		amqpCfg.Queue.AutoDelete = true
 	case opts.ConsumerGroup != "":
 		amqpCfg = wmamqp.NewDurablePubSubConfig(cfg.resolvedURL(), wmamqp.GenerateQueueNameTopicNameWithSuffix(opts.ConsumerGroup))
 	default:

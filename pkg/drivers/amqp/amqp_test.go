@@ -122,7 +122,11 @@ var _ = Describe("AMQP Driver", func() {
 		Expect(err).NotTo(HaveOccurred())
 		_, err = engine.Subscriber("primary", bcAuto, watermill.NopLogger{})
 		Expect(err).NotTo(HaveOccurred())
+		Expect(subCfg.Exchange.Durable).To(Equal(pubCfg.Exchange.Durable))
+		Expect(subCfg.Exchange.Durable).To(BeTrue())
+		Expect(subCfg.Exchange.GenerateName("orders")).To(Equal(pubCfg.Exchange.GenerateName("orders")))
 		Expect(subCfg.Queue.Durable).To(BeFalse())
+		Expect(subCfg.Queue.AutoDelete).To(BeTrue())
 
 		bcNamed, err := messaging.ApplySubscribeOptions(messaging.WithBroadcast(), messaging.WithSubscriberID("pod-1"))
 		Expect(err).NotTo(HaveOccurred())
