@@ -4,7 +4,7 @@ go 1.27.2
 
 require (
 	github.com/BeamFoundry/rays v0.6.0-rc.4
-	github.com/BeamFoundry/rays-watermill v0.1.0-rc.1-000000000000 // x-release-please-version
+	github.com/BeamFoundry/rays-watermill v0.1.0-rc.2-000000000000 // x-release-please-version
 	github.com/ThreeDotsLabs/watermill v1.5.3
 	github.com/ThreeDotsLabs/watermill-aws v1.0.3
 	github.com/aws/aws-sdk-go-v2 v1.41.7
