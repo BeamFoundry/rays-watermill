@@ -29,7 +29,6 @@ type WatermillAutoConfiguration struct {
 
 	props         *WatermillConfigurationProperties `@:"Inject"`
 	engines       map[string]WatermillDriverEngine  `@:"Inject"`
-	logger        Logging                           `@:"Inject"`
 	txManager     Optional[TransactionManager]      `@:"Inject"`
 	middlewares   []WatermillMiddleware             `@:"Inject"`
 	pubDecorators []WatermillPublisherDecorator     `@:"Inject"`
@@ -56,7 +55,7 @@ func (a *WatermillAutoConfiguration) WatermillProvider(
 		a.pubDecorators,
 		a.subDecorators,
 		txMgr,
-		NewRaysLoggerAdapter(a.logger),
+		NewRaysLoggerAdapter(rays.ApplicationContext().LoggerForPackage(WatermillLoggerPackage)),
 	)
 }
 

@@ -153,7 +153,7 @@ Register Rays Beams implementing:
 
 > **💧 Watermill Developer Note:** For managed subscriptions (`PubSub`, `Subscriber`, `MessageListener`), always use a `WatermillSubscriberDecorator` Beam rather than `WatermillAccess.Router().AddSubscriberDecorators(...)` so decoration wraps the driver *before* the backend subscription opens.
 
-For native Watermill features (such as CQRS or Forwarder), inject `core.WatermillAccess` to obtain `Router()`, scoped `Publisher(name)` / `Subscriber(name, opts...)` views, and `Logger()`.
+For native Watermill features (such as CQRS or Forwarder), inject `core.WatermillAccess` to obtain `Router()`, scoped `Publisher(name)` / `Subscriber(name, opts...)` views, and `Logger()` (backed by `rays.ApplicationContext().LoggerForPackage("github.com/ThreeDotsLabs/watermill")`, tunable under `rays.logging.loggers`).
 
 ## Application Configuration
 

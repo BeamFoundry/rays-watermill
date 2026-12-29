@@ -8,6 +8,10 @@ import (
 	. "github.com/BeamFoundry/rays/pkg/core"
 )
 
+// WatermillLoggerPackage is the Go package path passed to [ContainerConfiguration.LoggerForPackage]
+// so Watermill router and driver logs can be configured under `rays.logging.loggers`.
+const WatermillLoggerPackage = "github.com/ThreeDotsLabs/watermill"
+
 // RaysLoggerAdapter bridges Rays [Logging] to [watermill.LoggerAdapter].
 type RaysLoggerAdapter struct {
 	logger Logging

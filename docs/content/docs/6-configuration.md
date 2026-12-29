@@ -123,6 +123,20 @@ rays:
     enabled: false
 ```
 
+### Tuning Watermill Log Levels
+
+Watermill's router, built-in middlewares, and drivers log through `rays.ApplicationContext().LoggerForPackage("github.com/ThreeDotsLabs/watermill")` (`core.WatermillLoggerPackage`). By default, Watermill inherits your root `rays.logging.level`. To quiet Watermill's startup/routing `INFO` logs or enable `DEBUG`/`TRACE` message tracing independently of the rest of your application, set an override under `rays.logging.loggers`:
+
+```yaml
+rays:
+  logging:
+    level: INFO
+    loggers:
+      github.com/ThreeDotsLabs/watermill: WARN # or DEBUG / TRACE when debugging delivery
+```
+
+Prefix entries such as `github.com/ThreeDotsLabs/: WARN` also apply.
+
 ## Multiple Broker Instances
 
 You can connect to multiple instances of the same driver (or mix different drivers in the same application — for example `redisstream:cache` for fast broadcast invalidation alongside `kafka:orders` for durable order streams).

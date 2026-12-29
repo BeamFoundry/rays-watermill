@@ -232,10 +232,10 @@ var _, _ = any(&NativeWatermillSetup{}).(Stereotype)
 | `Router() *message.Router` | Returns the active managed `*message.Router`. |
 | `Publisher(name string) (message.Publisher, Error)` | Returns a scoped view over the cached, decorated driver publisher. Calling `Close()` on this view is a **no-op** so callers cannot accidentally close a shared broker connection. |
 | `Subscriber(name string, opts ...messaging.SubscribeOption) (message.Subscriber, Error)` | Returns a scoped view over the cached, decorated driver subscriber. Calling `Close()` cancels only subscriptions opened through that view without closing the underlying shared driver. Forwards `SubscribeInitialize(topic)` when supported by the driver (such as SQL). |
-| `Logger() watermill.LoggerAdapter` | Returns the `RaysLoggerAdapter` bridged to Rays `Logging`. |
+| `Logger() watermill.LoggerAdapter` | Returns the `RaysLoggerAdapter` backed by `rays.ApplicationContext().LoggerForPackage("github.com/ThreeDotsLabs/watermill")`. |
 
 > **💧 Watermill Developer Note — Message Conversion & Logging Helpers** (`wmcore` = `github.com/BeamFoundry/rays-watermill/pkg/core`, `rayscore` = `github.com/BeamFoundry/rays/pkg/core`):
 > - `wmcore.ToWatermillMessage(msg *messaging.Message) *message.Message`
 > - `wmcore.FromWatermillMessage(msg *message.Message) *messaging.Message`
-> - `wmcore.NewRaysLoggerAdapter(logger rayscore.Logging) *wmcore.RaysLoggerAdapter`
+> - `wmcore.WatermillLoggerPackage` (`"github.com/ThreeDotsLabs/watermill"`) and `wmcore.NewRaysLoggerAdapter(logger rayscore.Logging) *wmcore.RaysLoggerAdapter`
 > - Structured errors use `wmcore.NewWatermillError` / `wmcore.NewWatermillWrappedError` with canonical error names: `WatermillError`, `WatermillConfigError`, `WatermillDriverError`, and `WatermillRouterError`.
