@@ -4,7 +4,7 @@ go 1.27.2
 
 require (
 	github.com/BeamFoundry/rays v0.6.0-rc.4
-	github.com/BeamFoundry/rays-watermill v0.1.0-rc.1-000000000000 // x-release-please-version
+	github.com/BeamFoundry/rays-watermill v0.1.0-rc.2-000000000000 // x-release-please-version
 	github.com/ThreeDotsLabs/watermill v1.5.3
 	github.com/onsi/ginkgo/v2 v2.40.2
 	github.com/onsi/gomega v1.47.4
