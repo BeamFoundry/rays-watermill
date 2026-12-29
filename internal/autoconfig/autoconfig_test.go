@@ -1,7 +1,9 @@
 package autoconfig_test
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -105,5 +107,91 @@ var _ = Describe("Watermill Autoconfig", func() {
 		runner := GetBeamDefaultInstance[*autoconfig.WatermillRouterRunner]()
 		runner.Run(&wg)
 		wg.Wait()
+	})
+
+	It("routes Watermill logging through ContainerConfiguration.LoggerForPackage(WatermillLoggerPackage)", func() {
+		var buf bytes.Buffer
+		GetLogger().SetOutput(&buf)
+		DeferCleanup(func() {
+			GetLogger().SetOutput(GinkgoWriter)
+		})
+
+		// 1. Exact package override to WARN suppresses Info/Debug under root DEBUG while keeping Error.
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"level": "DEBUG",
+			"color": "OFF",
+			"loggers": map[string]any{
+				WatermillLoggerPackage: "WARN",
+			},
+		}, "rays.logging")).NotTo(HaveOccurred())
+
+		GetContainer().EnableScanning()
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		access := GetBeamDefaultInstance[WatermillAccess]()
+		wmLogger := access.Logger()
+		Expect(wmLogger).NotTo(BeNil())
+
+		buf.Reset()
+		wmLogger.Debug("wm debug suppressed", nil)
+		wmLogger.Info("wm info suppressed", nil)
+		wmLogger.Error("wm error visible", errors.New("boom"), nil)
+
+		out := buf.String()
+		Expect(out).NotTo(ContainSubstring("wm debug suppressed"))
+		Expect(out).NotTo(ContainSubstring("wm info suppressed"))
+		Expect(out).To(ContainSubstring("wm error visible"))
+		Expect(out).To(ContainSubstring("boom"))
+		Expect(GetContainer().Shutdown()).To(Succeed())
+
+		// 2. Exact package override to DEBUG enables Debug under root INFO while keeping Trace suppressed.
+		GetContainer().Reset()
+		GetLogger().SetOutput(&buf)
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"level": "INFO",
+			"color": "OFF",
+			"loggers": map[string]any{
+				WatermillLoggerPackage: "DEBUG",
+			},
+		}, "rays.logging")).NotTo(HaveOccurred())
+
+		GetContainer().EnableScanning()
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		wmLogger = GetBeamDefaultInstance[WatermillAccess]().Logger()
+		buf.Reset()
+		wmLogger.Trace("wm trace suppressed", nil)
+		wmLogger.Debug("wm debug visible", nil)
+		wmLogger.Info("wm info visible", nil)
+
+		out = buf.String()
+		Expect(out).NotTo(ContainSubstring("wm trace suppressed"))
+		Expect(out).To(ContainSubstring("wm debug visible"))
+		Expect(out).To(ContainSubstring("wm info visible"))
+		Expect(GetContainer().Shutdown()).To(Succeed())
+
+		// 3. Prefix override "github.com/ThreeDotsLabs/" also matches WatermillLoggerPackage.
+		GetContainer().Reset()
+		GetLogger().SetOutput(&buf)
+		Expect(GetContainer().LoadConfigAt(map[string]any{
+			"level": "DEBUG",
+			"color": "OFF",
+			"loggers": map[string]any{
+				"github.com/ThreeDotsLabs/": "WARN",
+			},
+		}, "rays.logging")).NotTo(HaveOccurred())
+
+		GetContainer().EnableScanning()
+		Expect(GetContainer().Initialize()).To(Succeed())
+
+		wmLogger = GetBeamDefaultInstance[WatermillAccess]().Logger()
+		buf.Reset()
+		wmLogger.Info("wm prefix info suppressed", nil)
+		wmLogger.Error("wm prefix error visible", nil, nil)
+
+		out = buf.String()
+		Expect(out).NotTo(ContainSubstring("wm prefix info suppressed"))
+		Expect(out).To(ContainSubstring("wm prefix error visible"))
+		Expect(GetContainer().Shutdown()).To(Succeed())
 	})
 })

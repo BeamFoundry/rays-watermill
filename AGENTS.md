@@ -34,7 +34,7 @@ import (
 ```
 
 - **Auto-wired Singleton Beams** (all guarded by `ConditionalOnProperty Name:"rays.watermill.enabled" MatchIfMissing:"true"` and `ConditionalOnMissingBeam` + `Primary`):
-  - `*router.WatermillMessagingProvider` (implements `messaging.MessagingProvider`)
+  - `*router.WatermillMessagingProvider` (implements `messaging.MessagingProvider`; logs via `rays.ApplicationContext().LoggerForPackage(core.WatermillLoggerPackage)`, i.e. `"github.com/ThreeDotsLabs/watermill"`, tunable via `rays.logging.loggers`)
   - `messaging.PubSub` (`PrimaryPubSub`, bound to `"default"` → also satisfies `messaging.Publisher` and `messaging.Subscriber` injections)
   - `core.WatermillAccess` (native Watermill router/publisher/subscriber/logger access)
 - **Disabling in tests/profiles**: Set `rays.watermill.enabled: false` to disable auto-configuration (for example when injecting `messaging.FakePubSub` instead).
@@ -224,7 +224,7 @@ All YAML keys bind **exact case-sensitively** to unexported `ConfigurationProper
 | :--- | :--- |
 | `github.com/BeamFoundry/rays-watermill` (root) | Blank-import entrypoint (`rays_watermill.go`) registering `internal/autoconfig` and built-in `gochannel` |
 | `internal/autoconfig` | Embedded default `config/watermill.yaml`, `rays.watermill` `ConfigurationProperties`, `MessagingProvider` / `Primary` `PubSub` / `WatermillAccess`, `WatermillRouterRunner` (`BeamRunner`), and `WatermillLifecycleHook` (`PreDestroy`) |
-| `pkg/core` | `WatermillBroker` (derived from `messaging.Broker`), `WatermillDriverEngine`, `WatermillMiddleware`, `WatermillPublisherDecorator`, `WatermillSubscriberDecorator`, `WatermillAccess`, `RaysLoggerAdapter`, `ToWatermillMessage` / `FromWatermillMessage`, canonical Watermill errors |
+| `pkg/core` | `WatermillBroker` (derived from `messaging.Broker`), `WatermillDriverEngine`, `WatermillMiddleware`, `WatermillPublisherDecorator`, `WatermillSubscriberDecorator`, `WatermillAccess`, `WatermillLoggerPackage` & `RaysLoggerAdapter`, `ToWatermillMessage` / `FromWatermillMessage`, canonical Watermill errors |
 | `pkg/router` | `RouterManager` (Watermill `*message.Router` + keepalive sentinel + configurable built-in & custom middlewares + dynamic subscriptions), `RouterSubscription`, `WatermillMessagingProvider`, `WatermillBrokerPubSub` |
 | `pkg/drivers/gochannel` *(in root module)* | Built-in default in-process driver (`Qualifier:"gochannel"`, `GoChannelConfigOverride`, ref-counted shared channel + competing group dispatcher) |
 | `pkg/drivers/redisstream` *(sub-module)* | `watermill-redisstream` (`Qualifier:"redisstream"`), `RedisStreamConfigOverride`, `RedisStreamTLSConfigProvider` |

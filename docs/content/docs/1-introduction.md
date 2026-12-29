@@ -75,5 +75,5 @@ Using a messaging library directly in a large Go service typically means hand-wi
 > | `router.AddMiddleware(...)` | Built-in YAML middlewares (`rays.watermill.router.middlewares`) + custom `WatermillMiddleware` Beams |
 > | `router.AddPublisherDecorators` / `AddSubscriberDecorators` | `WatermillPublisherDecorator` / `WatermillSubscriberDecorator` Beams (wraps drivers *before* backend subscription opens) |
 > | `message.Message` (`UUID`, `Payload`, `Metadata`, `Context`) | `messaging.Message` (`ID`, `Payload`, `Metadata`, `Context`), converted via `ToWatermillMessage` / `FromWatermillMessage` |
-> | `watermill.LoggerAdapter` | Automatically bridged to Rays `Logging` via `RaysLoggerAdapter` |
+> | `watermill.LoggerAdapter` | Automatically bridged to Rays `Logging` via `RaysLoggerAdapter` backed by `LoggerForPackage("github.com/ThreeDotsLabs/watermill")` |
 > | Driver `NewPublisher` / `NewSubscriber` | Registered `WatermillDriverEngine` sub-modules configured under `rays.watermill.drivers.<driver>.<instance>` |
